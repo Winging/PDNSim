@@ -58,6 +58,16 @@ class PDNSim
   void                     read_default_resistance(const char* def_res);
   void                     analyze_power_grid();
 
+  // GPU configuration methods
+  void                     set_gpu_enabled(bool enable);
+  void                     set_solver_type(const char* type);
+  void                     set_gpu_device(int device_id);
+  void                     set_tolerance(float tol);
+  void                     set_max_iterations(int iters);
+  void                     set_mixed_precision(bool enable);
+  void                     set_enable_validation(bool enable);
+  void                     print_gpu_config();
+
  private:
   int db_id;
 };

@@ -42,6 +42,41 @@ find_package(TCL REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(SWIG REQUIRED)
 
+# Find CUDA for GPU acceleration
+# Try CUDAToolkit first (CMake 3.17+), fallback to CUDA (older CMake)
+if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.17")
+  find_package(CUDAToolkit QUIET)
+  if(CUDAToolkit_FOUND)
+    set(CUDA_FOUND TRUE)
+    set(CUDA_INCLUDE_DIRS ${CUDAToolkit_INCLUDE_DIRS})
+    set(CUDA_LIBRARIES ${CUDAToolkit_LIBRARIES})
+    message(STATUS "Found CUDA Toolkit: ${CUDA_VERSION}")
+  endif()
+else()
+  find_package(CUDA QUIET)
+endif()
+
+if(CUDA_FOUND)
+  message(STATUS "Found CUDA Toolkit: ${CUDA_VERSION}")
+  message(STATUS "CUDA Include Directories: ${CUDA_INCLUDE_DIRS}")
+  enable_language(CUDA)
+  set(CMAKE_CUDA_STANDARD 11)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  set(CMAKE_CUDA_SEPARABLE_COMPILATION ON)
+
+  # Aggressive CUDA optimization flags
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -O3 -lineinfo")
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --use_fast_math")
+  set(CMAKE_CUDA_FLAGS_RELEASE "${CMAKE_CUDA_FLAGS_RELEASE} -O3")
+
+  # Set CUDA architecture (can be overridden with -DCMAKE_CUDA_ARCHITECTURES)
+  if(NOT CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES "75;80;86")  # Turing, Ampere, Ampere refresh
+  endif()
+else()
+  message(WARNING "CUDA Toolkit not found. GPU acceleration will be disabled.")
+endif()
+
 
 # for cimg
 #if( USE_CIMG_LIB )
@@ -54,7 +89,7 @@ find_package(SWIG REQUIRED)
 #endif()
 
 
-set (PDNSIM_SRC 
+set (PDNSIM_SRC
   src/pdnsim_external.cpp
   src/node.cpp
   src/gmat.cpp
@@ -64,6 +99,30 @@ set (PDNSIM_SRC
   src/pdnsim_wrap.cpp
   )
 
+# GPU source files (if CUDA is available)
+if(CUDA_FOUND)
+  set(PDNSIM_CUDA_SRC
+    src/gpu_utils.cu
+    src/gpu_gmat.cu
+  )
+
+  set(PDNSIM_CUDA_CPP
+    src/gpu_config.cpp
+    src/gpu_utils.cpp
+    src/gpu_gmat.cpp
+  )
+
+  set(PDNSIM_CUDA_HEADER
+    src/gpu_config.h
+    src/gpu_utils.h
+    src/gpu_gmat.h
+  )
+else()
+  set(PDNSIM_CUDA_SRC "")
+  set(PDNSIM_CUDA_CPP "")
+  set(PDNSIM_CUDA_HEADER "")
+endif()
+
 
 set (PDNSIM_HEADER
   src/ir_solver.h
@@ -71,6 +130,7 @@ set (PDNSIM_HEADER
   src/gmat.h
   src/pdnsim_external.h
   src/get_power.h
+  ${PDNSIM_CUDA_HEADER}
 )
 
 set (PDNSIM_SWIG_FILES 
@@ -79,10 +139,12 @@ set (PDNSIM_SWIG_FILES
 
   
 ############################################################
-# Create a library 
+# Create a library
 ############################################################
 add_library( pdnsimlib  SHARED
         ${PDNSIM_SRC}
+        ${PDNSIM_CUDA_CPP}
+        ${PDNSIM_CUDA_SRC}
 )
 
 set_target_properties( pdnsimlib 
@@ -103,6 +165,8 @@ add_custom_command(OUTPUT ${PDNSIM_HOME}/src/pdnsim_wrap.cpp
 
 add_executable( pdnsim
   ${PDNSIM_SRC}
+  ${PDNSIM_CUDA_CPP}
+  ${PDNSIM_CUDA_SRC}
 )  
 
 add_dependencies( pdnsim opendb )
@@ -133,7 +197,13 @@ target_include_directories( pdnsim
   ${OPENSTA_HOME}/verilog
 )
 
-target_include_directories( pdnsimlib 
+# Add CUDA include directories if available
+if(CUDA_FOUND)
+  target_include_directories( pdnsim PUBLIC ${CUDA_INCLUDE_DIRS} )
+  target_compile_definitions( pdnsim PUBLIC HAS_CUDA )
+endif()
+
+target_include_directories( pdnsimlib
   PUBLIC
   ${OPENDB_HOME}/include/opendb
   ${SUPERLU_HOME}/SRC
@@ -153,6 +223,12 @@ target_include_directories( pdnsimlib
   ${OPENSTA_HOME}/verilog
 )
 
+# Add CUDA include directories if available
+if(CUDA_FOUND)
+  target_include_directories( pdnsimlib PUBLIC ${CUDA_INCLUDE_DIRS} )
+  target_compile_definitions( pdnsimlib PUBLIC HAS_CUDA )
+endif()
+
 target_link_libraries(pdnsim
   PUBLIC
   ${TCL_LIBRARY}
@@ -160,7 +236,16 @@ target_link_libraries(pdnsim
   ${ZLIB_LIBRARIES}
   superlu
   opendb
-  )
+)
+
+# Link CUDA libraries if available
+if(CUDA_FOUND)
+  if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.17")
+    target_link_libraries(pdnsim PUBLIC CUDA::cuda_driver CUDA::cuda_runtime CUDA::cusparse)
+  else()
+    target_link_libraries(pdnsim PUBLIC ${CUDA_LIBRARIES} ${CUDA_CUBLAS_LIBRARIES})
+  endif()
+endif()
 
 ############################################################
 # Install  

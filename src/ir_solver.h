@@ -35,6 +35,12 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "gmat.h"
 #include "db.h"
+
+// GPU support (if available)
+#ifdef HAS_CUDA
+#include "gpu_config.h"
+#include "gpu_gmat.h"
+#endif
 //! Class for IR solver
 /* 
  * Builds the equations GV=J and uses SuperLU 
@@ -63,16 +69,31 @@ class IRSolver
     m_top_module   = top_module;
     m_vsrc_file    = vsrc_loc;
     m_def_res      = def_res_val;
+#ifdef HAS_CUDA
+    m_gpu_gmat          = nullptr;
+    m_use_gpu_assembly  = pdnsim::GpuConfig::GetInstance().use_gpu();
+#endif
     ReadC4Data();
     ReadResData();
     CreateGmat();
     CreateJ();
     AddC4Bump();
     m_Gmat->GenerateCSCMatrix();
+#ifdef HAS_CUDA
+    // Optionally convert to GPU format for accelerated solving
+    if (m_use_gpu_assembly) {
+      ConvertGMatToGPU();
+    }
+#endif
   }
   //! IRSolver destructor
   ~IRSolver() {
     delete m_Gmat;
+#ifdef HAS_CUDA
+    if (m_gpu_gmat != nullptr) {
+      delete m_gpu_gmat;
+    }
+#endif
   }
   //! Worst case voltage at the lowest layer nodes
   double                                      wc_voltage;
@@ -105,8 +126,15 @@ class IRSolver
   //! Voltage source file
   std::string              m_vsrc_file;
   std::string              m_def_res;
-  //! G matrix for voltage 
+  //! G matrix for voltage
   GMat*                    m_Gmat;
+
+#ifdef HAS_CUDA
+  //! GPU matrix (if GPU assembly enabled)
+  pdnsim::GPUGMat*          m_gpu_gmat;
+  //! Flag to enable GPU assembly
+  bool                      m_use_gpu_assembly;
+#endif
   //! Node density in the lower most layer to append the current sources
   int m_node_density{2800};  // TODO get from somewhere
   //! Routing Level of the top layer
@@ -130,5 +158,11 @@ class IRSolver
   void                                           CreateJ();
   //! Function to create a G matrix using the nodes
   void                                           CreateGmat();
+#ifdef HAS_CUDA
+  //! Function to create G matrix on GPU
+  void                                           CreateGmatGPU();
+  //! Function to convert CPU GMat to GPU format
+  void                                           ConvertGMatToGPU();
+#endif
 };
 #endif
