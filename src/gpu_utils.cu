@@ -28,4 +28,9 @@ void InitializeDeviceArray(double* d_arr, int size, double value) {
   CUDA_CHECK_LAST_ERROR();
 }
 
+// Helper to zero out device memory
+void CudaUtils::MemsetZero(void* d_ptr, size_t bytes) {
+  CUDA_CHECK(cudaMemset(d_ptr, 0, bytes));
+}
+
 }  // namespace pdnsim

@@ -228,11 +228,8 @@ __global__ void process_wires_kernel(
 // Helper Functions (Host-side)
 // =============================================================================
 
-// Build spatial hash table on GPU
-void GPUGMat::CreateSpatialHash(const std::vector<Node*>& nodes) {
-  // TODO: Implement spatial hash construction
-  // This will be called before matrix assembly
-}
+// Note: CreateSpatialHash implementation is in gpu_gmat.cpp
+// This .cu file contains only CUDA kernels and device-side code
 
 // Parallel conductance update implementation
 void GPUGMat::SetConductanceParallel(const std::vector<ConductanceUpdate>& updates) {
@@ -268,6 +265,31 @@ void GPUGMat::SetConductanceParallel(const std::vector<ConductanceUpdate>& updat
 
   // Cleanup
   CUDA_CHECK(cudaFree(d_updates));
+}
+
+// Wrapper function for launching build_spatial_hash_kernel
+// This is called from gpu_gmat.cpp (C++ code)
+extern "C" void pdnsim_build_spatial_hash(
+    const GPUNode* nodes,
+    int num_nodes,
+    int* d_keys,
+    int* d_values,
+    int table_size
+) {
+  if (num_nodes == 0) return;
+
+  int threads_per_block = 256;
+  int blocks = (num_nodes + threads_per_block - 1) / threads_per_block;
+
+  build_spatial_hash_kernel<<<blocks, threads_per_block>>>(
+      nodes,
+      num_nodes,
+      d_keys,
+      d_values,
+      table_size
+  );
+  CUDA_CHECK_LAST_ERROR();
+  CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 }  // namespace pdnsim

@@ -8,6 +8,9 @@
 #include <vector>
 #include <map>
 
+// Forward declaration of global Node class
+class Node;
+
 namespace pdnsim {
 
 // Forward declaration (use in .cpp files instead for better compilation)
@@ -142,8 +145,8 @@ public:
   ~GPUGMat();
 
   // Node management
-  void UploadNodes(const std::vector<class Node*>& nodes);
-  void DownloadNodes(std::vector<class Node*>& nodes);
+  void UploadNodes(const std::vector<::Node*>& nodes);
+  void DownloadNodes(std::vector<::Node*>& nodes);
   GPUNode* GetDeviceNodes() { return d_nodes; }
   int GetNodeCount() const { return m_node_count; }
 
@@ -177,8 +180,8 @@ private:
   float m_assembly_time_ms;
 
   // Helper methods
-  void InitializeNodeArrayInternal(const std::vector<class Node*>& nodes);
-  int CreateSpatialHash(const std::vector<class Node*>& nodes);
+  void InitializeNodeArrayInternal(const std::vector<::Node*>& nodes);
+  void CreateSpatialHash(const std::vector<::Node*>& nodes);
 };
 
 // Spatial hash table for O(1) node lookup on GPU
@@ -197,7 +200,7 @@ struct SpatialHashTable {
 
   void Allocate(int size);
   void FreeDevice();
-  void Build(const std::vector<class Node*>& nodes);
+  void Build(const std::vector<::Node*>& nodes);
 };
 
 }  // namespace pdnsim

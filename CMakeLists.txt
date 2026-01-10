@@ -29,8 +29,23 @@ ${PROJECT_SOURCE_DIR}/modules/superlu
 set(BUILD_PYTHON OFF)
 set(BUILD_TCL ON)
 
+# Configure TCL headers before adding OpenSTA
+if(EXISTS /usr/include/tcl8.6/tcl.h)
+  set(TCL_HEADER /usr/include/tcl8.6/tcl.h CACHE FILEPATH "TCL header file")
+  set(TCL_HEADER_DIR /usr/include/tcl8.6 CACHE PATH "TCL header directory")
+  message(STATUS "Setting TCL_HEADER to ${TCL_HEADER}")
+  message(STATUS "Setting TCL_HEADER_DIR to ${TCL_HEADER_DIR}")
+endif()
+
 add_subdirectory(${OPENDB_HOME} ${CMAKE_CURRENT_BINARY_DIR}/module/OpenDB)
 add_subdirectory(${OPENSTA_HOME})
+
+# Add TCL include directory to OpenSTA if it exists
+if(EXISTS /usr/include/tcl8.6)
+  target_include_directories(OpenSTA SYSTEM PUBLIC /usr/include/tcl8.6)
+  message(STATUS "Added TCL include directory to OpenSTA")
+endif()
+
 add_subdirectory(${SUPERLU_HOME})
 
 set(ENV{TYPE_CALL} library)
@@ -69,6 +84,9 @@ if(CUDA_FOUND)
   set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --use_fast_math")
   set(CMAKE_CUDA_FLAGS_RELEASE "${CMAKE_CUDA_FLAGS_RELEASE} -O3")
 
+  # Don't inherit host compiler warning flags for NVCC
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcompiler -O3")
+
   # Set CUDA architecture (can be overridden with -DCMAKE_CUDA_ARCHITECTURES)
   if(NOT CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES "75;80;86")  # Turing, Ampere, Ampere refresh
@@ -104,18 +122,21 @@ if(CUDA_FOUND)
   set(PDNSIM_CUDA_SRC
     src/gpu_utils.cu
     src/gpu_gmat.cu
+    src/gpu_solver.cu
   )
 
   set(PDNSIM_CUDA_CPP
     src/gpu_config.cpp
     src/gpu_utils.cpp
     src/gpu_gmat.cpp
+    src/gpu_solver.cpp
   )
 
   set(PDNSIM_CUDA_HEADER
     src/gpu_config.h
     src/gpu_utils.h
     src/gpu_gmat.h
+    src/gpu_solver.h
   )
 else()
   set(PDNSIM_CUDA_SRC "")
@@ -175,10 +196,11 @@ add_dependencies( pdnsim sta )
 
 
 ############################################################
-# include directories 
+# include directories
 ############################################################
 target_include_directories( pdnsim
   PUBLIC
+  ${OPENDB_HOME}/include
   ${OPENDB_HOME}/include/opendb
   ${SUPERLU_HOME}/SRC
   ${SUPERLU_HOME}/CBLAS
@@ -201,10 +223,26 @@ target_include_directories( pdnsim
 if(CUDA_FOUND)
   target_include_directories( pdnsim PUBLIC ${CUDA_INCLUDE_DIRS} )
   target_compile_definitions( pdnsim PUBLIC HAS_CUDA )
+  # Remove problematic host compiler flags for CUDA compilation
+  set_source_files_properties(${PDNSIM_CUDA_SRC} PROPERTIES
+    COMPILE_FLAGS "-Xcompiler -O3"  # Only pass optimization flag to host compiler
+  )
+endif()
+
+# Add Eigen include directory
+if(EXISTS /usr/include/eigen3)
+  target_include_directories( pdnsim PUBLIC /usr/include/eigen3 )
+endif()
+
+# Add TCL include directories
+if(EXISTS /usr/include/tcl8.6)
+  target_include_directories( pdnsim PUBLIC /usr/include/tcl8.6 )
+  set(TCL_HEADER_DIR /usr/include/tcl8.6 CACHE PATH "TCL header directory")
 endif()
 
 target_include_directories( pdnsimlib
   PUBLIC
+  ${OPENDB_HOME}/include
   ${OPENDB_HOME}/include/opendb
   ${SUPERLU_HOME}/SRC
   ${SUPERLU_HOME}/CBLAS
@@ -229,6 +267,16 @@ if(CUDA_FOUND)
   target_compile_definitions( pdnsimlib PUBLIC HAS_CUDA )
 endif()
 
+# Add Eigen include directory
+if(EXISTS /usr/include/eigen3)
+  target_include_directories( pdnsimlib PUBLIC /usr/include/eigen3 )
+endif()
+
+# Add TCL include directories
+if(EXISTS /usr/include/tcl8.6)
+  target_include_directories( pdnsimlib PUBLIC /usr/include/tcl8.6 )
+endif()
+
 target_link_libraries(pdnsim
   PUBLIC
   ${TCL_LIBRARY}
@@ -241,9 +289,18 @@ target_link_libraries(pdnsim
 # Link CUDA libraries if available
 if(CUDA_FOUND)
   if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.17")
-    target_link_libraries(pdnsim PUBLIC CUDA::cuda_driver CUDA::cuda_runtime CUDA::cusparse)
+    target_link_libraries(pdnsim PUBLIC
+      CUDA::cuda_driver
+      CUDA::cuda_runtime
+    )
   else()
     target_link_libraries(pdnsim PUBLIC ${CUDA_LIBRARIES} ${CUDA_CUBLAS_LIBRARIES})
+  endif()
+  # Link cuSPARSE library explicitly
+  find_library(CUSPARSE_LIBRARY cusparse HINTS ${CUDA_TOOLKIT_ROOT_DIR}/lib64)
+  if(CUSPARSE_LIBRARY)
+    target_link_libraries(pdnsim PUBLIC ${CUSPARSE_LIBRARY})
+    message(STATUS "Found cuSPARSE: ${CUSPARSE_LIBRARY}")
   endif()
 endif()
 

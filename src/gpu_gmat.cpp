@@ -7,9 +7,9 @@
 #include <stdexcept>
 
 // CUDA kernel declarations (defined in gpu_gmat.cu)
-namespace pdnsim {
-  __global__ void build_spatial_hash_kernel(
-      const GPUNode* nodes,
+extern "C" {
+  void pdnsim_build_spatial_hash(
+      const pdnsim::GPUNode* nodes,
       int num_nodes,
       int* d_keys,
       int* d_values,
@@ -17,7 +17,9 @@ namespace pdnsim {
   );
 }
 
-using Node = ::Node;  // Use global Node class
+namespace pdnsim {
+// Use global Node class (not pdnsim::Node which is just forward-declared)
+using ::Node;
 
 // =============================================================================
 // COOMatrix Implementation
@@ -124,9 +126,9 @@ void SpatialHashTable::Allocate(int size) {
   d_keys = static_cast<int*>(CudaUtils::AllocateDevice(bytes));
   d_values = static_cast<int*>(CudaUtils::AllocateDevice(bytes));
 
-  // Initialize to zero
-  CUDA_CHECK(cudaMemset(d_keys, 0, bytes));
-  CUDA_CHECK(cudaMemset(d_values, 0, bytes));
+  // Initialize to zero using helper function from .cu file
+  CudaUtils::MemsetZero(d_keys, bytes);
+  CudaUtils::MemsetZero(d_values, bytes);
 }
 
 void SpatialHashTable::FreeDevice() {
@@ -140,12 +142,12 @@ void SpatialHashTable::FreeDevice() {
   }
 }
 
-void SpatialHashTable::Build(const std::vector<Node*>& nodes) {
+void SpatialHashTable::Build(const std::vector<::Node*>& nodes) {
   // Convert nodes to GPU format
   std::vector<GPUNode> gpu_nodes;
   gpu_nodes.reserve(nodes.size());
 
-  for (const auto* node : nodes) {
+  for (auto* node : nodes) {
     GPUNode gpu_node;
     NodeLoc loc = node->GetLoc();
     gpu_node.x = loc.first;
@@ -168,22 +170,16 @@ void SpatialHashTable::Build(const std::vector<Node*>& nodes) {
   d_nodes = static_cast<GPUNode*>(CudaUtils::AllocateDevice(nodes_bytes));
   CudaUtils::CopyToDevice(d_nodes, gpu_nodes.data(), nodes_bytes);
 
-  // Build hash table on GPU using CUDA kernel
-  int threads_per_block = 256;
-  int blocks = (gpu_nodes.size() + threads_per_block - 1) / threads_per_block;
-
-  // Call the kernel from gpu_gmat.cu
-  build_spatial_hash_kernel<<<blocks, threads_per_block>>>(
+  // Build hash table on GPU using helper function from .cu file
+  pdnsim_build_spatial_hash(
       d_nodes,
       gpu_nodes.size(),
       d_keys,
       d_values,
       table_size
   );
-  CUDA_CHECK_LAST_ERROR();
 
-  // Synchronize and cleanup
-  CUDA_CHECK(cudaDeviceSynchronize());
+  // Cleanup
   CudaUtils::FreeDevice(d_nodes);
 
   num_entries = nodes.size();
@@ -213,7 +209,7 @@ GPUGMat::~GPUGMat() {
   m_device_csr.FreeDevice();
 }
 
-void GPUGMat::UploadNodes(const std::vector<Node*>& nodes) {
+void GPUGMat::UploadNodes(const std::vector<::Node*>& nodes) {
   if (nodes.empty()) {
     throw std::runtime_error("Cannot upload empty node array");
   }
@@ -221,12 +217,12 @@ void GPUGMat::UploadNodes(const std::vector<Node*>& nodes) {
   InitializeNodeArrayInternal(nodes);
 }
 
-void GPUGMat::InitializeNodeArrayInternal(const std::vector<Node*>& nodes) {
+void GPUGMat::InitializeNodeArrayInternal(const std::vector<::Node*>& nodes) {
   // Convert CPU nodes to GPU format
   std::vector<GPUNode> gpu_nodes;
   gpu_nodes.reserve(nodes.size());
 
-  for (const auto* node : nodes) {
+  for (auto* node : nodes) {
     GPUNode gpu_node;
     NodeLoc loc = node->GetLoc();
     gpu_node.x = loc.first;
@@ -321,7 +317,7 @@ void GPUGMat::ConvertCOOtoCSR(const COOMatrix& coo, CSRMatrix& csr) {
   }
 }
 
-int GPUGMat::CreateSpatialHash(const std::vector<Node*>& nodes) {
+void GPUGMat::CreateSpatialHash(const std::vector<::Node*>& nodes) {
   // Build spatial hash for O(1) node lookup
   // Hash table size should be ~2x the number of nodes for good performance
   int hash_size = nodes.size() * 2;
@@ -329,8 +325,6 @@ int GPUGMat::CreateSpatialHash(const std::vector<Node*>& nodes) {
 
   SpatialHashTable hash_table;
   hash_table.Build(nodes);
-
-  return hash_size;
 }
 
 }  // namespace pdnsim

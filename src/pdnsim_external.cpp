@@ -133,8 +133,29 @@ void PDNSim::import_lef(const char* lef)
   } else {
     db = odb::dbDatabase::getDatabase(db_id);
   }
+
   odb::lefin lefReader(db, false);
-  lefReader.createTechAndLib("testlib", lef);
+
+  // Extract library name from LEF file path (using basename)
+  std::string lef_path(lef);
+  size_t last_slash = lef_path.find_last_of("/\\");
+  std::string lib_name = (last_slash != std::string::npos) ?
+                         lef_path.substr(last_slash + 1) : lef_path;
+
+  odb::dbLib* lib = nullptr;
+
+  // Use the same pattern as odb_read_lef from OpenDB helpers
+  if (!db->getTech()) {
+    // No tech exists, create both tech and lib
+    lib = lefReader.createTechAndLib(lib_name.c_str(), lef);
+  } else {
+    // Tech already exists, just create lib
+    lib = lefReader.createLib(lib_name.c_str(), lef);
+  }
+
+  if (!lib) {
+    std::cerr << "ERROR: Failed to import LEF file " << lef << std::endl;
+  }
 }
 
 void PDNSim::import_def(const char* def)
@@ -212,12 +233,20 @@ void PDNSim::import_db(const char* dbLoc)
 void PDNSim::analyze_power_grid()
 {
   GMat*     gmat_obj;
+
   IRSolver* irsolve_h = new IRSolver(
       db, verilog_stor, top_cell_name, sdc_file, lib_stor, vsrc_loc, def_res_val);
   gmat_obj = irsolve_h->GetGMat();
   irsolve_h->SolveIR();
   std::vector<Node*> nodes       = gmat_obj->GetAllNodes();
-  int                unit_micron = (db->getTech())->getDbUnitsPerMicron();
+
+  odb::dbTech* tech = db->getTech();
+  if (!tech) {
+    std::cerr << "ERROR: Cannot get technology for unit conversion" << std::endl;
+    return;
+  }
+
+  int unit_micron = tech->getDbUnitsPerMicron();
   ofstream current_file;
   ofstream voltage_file;
   current_file.open("J.csv");

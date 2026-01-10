@@ -40,6 +40,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #ifdef HAS_CUDA
 #include "gpu_config.h"
 #include "gpu_gmat.h"
+#include "gpu_solver.h"
 #endif
 //! Class for IR solver
 /* 
@@ -72,6 +73,7 @@ class IRSolver
 #ifdef HAS_CUDA
     m_gpu_gmat          = nullptr;
     m_use_gpu_assembly  = pdnsim::GpuConfig::GetInstance().use_gpu();
+    m_gpu_solver        = nullptr;
 #endif
     ReadC4Data();
     ReadResData();
@@ -92,6 +94,9 @@ class IRSolver
 #ifdef HAS_CUDA
     if (m_gpu_gmat != nullptr) {
       delete m_gpu_gmat;
+    }
+    if (m_gpu_solver != nullptr) {
+      delete m_gpu_solver;
     }
 #endif
   }
@@ -126,14 +131,29 @@ class IRSolver
   //! Voltage source file
   std::string              m_vsrc_file;
   std::string              m_def_res;
+  std::string              m_spice_out_file;
+  std::string              m_out_file;
+  std::string              m_power_net;
+  //! Power wires
+  std::vector<odb::dbSBox*> m_power_wires;
+  //! Power nets
+  std::vector<odb::dbNet*> m_power_nets;
   //! G matrix for voltage
   GMat*                    m_Gmat;
+  //! Connection only flag
+  bool                     m_connection_only{false};
+  //! Connection result
+  bool                     m_connection{false};
+  //! Build result
+  bool                     m_result{false};
 
 #ifdef HAS_CUDA
   //! GPU matrix (if GPU assembly enabled)
   pdnsim::GPUGMat*          m_gpu_gmat;
   //! Flag to enable GPU assembly
   bool                      m_use_gpu_assembly;
+  //! GPU iterative solver
+  pdnsim::GPUSparseSolver*  m_gpu_solver;
 #endif
   //! Node density in the lower most layer to append the current sources
   int m_node_density{2800};  // TODO get from somewhere
@@ -141,6 +161,10 @@ class IRSolver
   int m_top_layer{0};
   //! Direction of the top layer
   odb::dbTechLayerDir::Value m_top_layer_dir;
+  //! Routing Level of the bottom layer
+  int m_bottom_layer{0};
+  //! Direction of the bottom layer
+  odb::dbTechLayerDir::Value m_bottom_layer_dir;
   //! Current vector 1D
   std::vector<double>                            m_J;
   //! C4 bump locations and values
@@ -150,14 +174,50 @@ class IRSolver
   //! Locations of the C4 bumps in the G matrix
   std::vector<std::pair<NodeIdx,double>>         m_C4Nodes;
   //! Function to add C4 bumps to the G matrix
-  void                                           AddC4Bump();
+  bool                                           AddC4Bump();
   //! Function that parses the Vsrc file
   void                                           ReadC4Data();
   void                                           ReadResData();
+  bool                                           GetPowerNets();
+  void                                           GetPowerNetWires();
+  void                                           FindTopBottomPDNLayer();
+  void                                           CreateNodes();
+  bool                                           CreateConnections();
   //! Function to create a J vector from the current map
-  void                                           CreateJ();
+  bool                                           CreateJ();
   //! Function to create a G matrix using the nodes
   void                                           CreateGmat();
+  //! Function to create stripe nodes
+  void                                           CreateStripeNodes(odb::dbSBox* wire);
+  //! Function to create RDL nodes
+  void                                           CreateRDLNodes();
+  void                                           CreateViaNodes(odb::dbSBox* via);
+  void                                           CreateViaEnclosureNode(odb::dbTechLayer* layer, int x, int y,
+                                                                    std::map<std::string, int> via_params_map,
+                                                                    int via_layer_num);
+  //! Function to create stripe connections
+  bool                                           CreateStripeConnections(odb::dbSBox* wire);
+  Node*                                          GetViaNode(odb::dbTechLayer* via_layer, int x, int y);
+  //! Function to create via connections
+  bool                                           CreateViaConnections(odb::dbSBox* curWire);
+  //! Function to get layer resistivity
+  double                                         GetLayerRho(odb::dbTechLayer* layer);
+  //! Function to create via enclosure connections
+  bool                                           CreateViaEnclosureConnections(odb::dbTechLayer* via_layer, int x, int y,
+                                                                     std::map<std::string, int> via_params_map,
+                                                                     int via_layer_num);
+  //! Function to check connectivity
+  bool                                           CheckConnectivity();
+  //! Function to get connection test status
+  int                                            GetConnectionTest();
+  //! Function to get result status
+  bool                                           GetResult();
+  //! Function to print Spice netlist
+  int                                            PrintSpice();
+  //! Function to build power grid
+  bool                                           Build();
+  //! Function to build connections
+  bool                                           BuildConnection();
 #ifdef HAS_CUDA
   //! Function to create G matrix on GPU
   void                                           CreateGmatGPU();

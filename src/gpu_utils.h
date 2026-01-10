@@ -40,6 +40,9 @@ public:
   static void CopyToHost(void* dst, const void* src, size_t bytes);
   static void CopyDeviceToDevice(void* dst, const void* src, size_t bytes);
 
+  // Memory operations
+  static void MemsetZero(void* d_ptr, size_t bytes);
+
   // Async memory transfer with streams
   static void CopyToDeviceAsync(void* dst, const void* src, size_t bytes,
                                  cudaStream_t stream);
