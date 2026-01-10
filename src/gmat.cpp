@@ -416,6 +416,19 @@ void GMat::AddC4Bump(int t_loc, int t_C4Num)
   // SuperLU handles this structure properly, even though Eigen struggles with it
 }
 
+//! Function to add Norton equivalent conductance
+/*!
+ * Adds conductance from a node to ground using Norton equivalent formulation.
+ * This is used for GPU solver to make the matrix symmetric positive definite (SPD).
+ *
+ * \param t_loc Node location (row/column index in the matrix)
+ * \param t_conductance Conductance value to add to diagonal
+ */
+void GMat::AddNortonConductance(int t_loc, double t_conductance)
+{
+  UpdateConductance(t_loc, t_loc, t_conductance);
+}
+
 
 //! Function which converts the DOK matrix into CSC format in a sparse method 
 /*!

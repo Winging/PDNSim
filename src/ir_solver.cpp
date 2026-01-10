@@ -575,6 +575,55 @@ bool IRSolver::AddC4Bump()
   return true;
 }
 
+//! Function to add C4 bumps using Norton equivalents
+/*!
+ * Converts voltage sources to Norton equivalents (current source with parallel resistance).
+ * This makes the conductance matrix symmetric positive definite (SPD) for CG solver.
+ *
+ * For each C4 bump with voltage Vsrc at node n:
+ * - Add conductance G_norton = 1/R_norton from node to ground (diagonal entry)
+ * - Add current source I = Vsrc / R_norton to J vector
+ * - Does NOT add constraint rows/columns like MNA formulation
+ *
+ * \return true if successful, false otherwise
+ */
+bool IRSolver::AddC4BumpNorton()
+{
+  if (m_C4Bumps.size() == 0) {
+    std::cerr << "ERROR: Invalid number of voltage sources" << std::endl;
+    return false;
+  }
+
+  std::cout << "INFO: Using Norton equivalents for C4 bumps (R_norton = "
+            << m_norton_resistance << " ohms)" << std::endl;
+
+  double G_norton = 1.0 / m_norton_resistance;  // Large conductance
+
+  for (unsigned int it = 0; it < m_C4Nodes.size(); ++it) {
+    NodeIdx node_loc = m_C4Nodes[it].first;
+    double voltage = m_C4Nodes[it].second;
+
+    // Add Norton conductance to diagonal (node to ground)
+    // G[node_loc, node_loc] += G_norton
+    m_Gmat->AddNortonConductance(node_loc, G_norton);
+
+    // Add Norton current source to J vector
+    // J[node_loc] += Vsrc / R_norton = Vsrc * G_norton
+    // Note: m_J may not be sized yet, so we need to handle that
+    if (m_J.size() <= static_cast<size_t>(node_loc)) {
+      m_J.resize(node_loc + 1, 0.0);
+    }
+    m_J[node_loc] += voltage * G_norton;
+
+    std::cout << "  C4 bump " << it << ": node=" << node_loc
+              << ", Vsrc=" << voltage << "V, I_norton="
+              << (voltage * G_norton) << "A" << std::endl;
+  }
+
+  vdd = m_C4Nodes[0].second;  // Store voltage for reference
+  return true;
+}
+
 
 
 //! Function that parses the Vsrc file
@@ -1368,6 +1417,8 @@ void IRSolver::ConvertGMatToGPU()
     std::cout << "INFO: Nodes: " << num_nodes << ", C4 bumps: " << num_c4 << std::endl;
 
     // Create GPU matrix
+    // Note: With Norton equivalents, num_c4 is passed but not used to expand matrix dimensions
+    // The matrix stays num_nodes x num_nodes (SPD)
     if (m_gpu_gmat != nullptr) {
       delete m_gpu_gmat;
     }

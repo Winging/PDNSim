@@ -105,6 +105,9 @@ class GMat
               int                        t_y_max);
   //! Function to add the voltage source based on C4 bump location
   void       AddC4Bump(int t_loc, int t_C4Num);
+  //! Function to add Norton equivalent conductance for voltage sources
+  // Adds conductance from node to ground (for SPD matrix formulation)
+  void       AddNortonConductance(int t_loc, double t_conductance);
   //! Function which generates the compressed sparse column matrix
   void       GenerateCSCMatrix();
   //! Function to return a vector which contains a  pointer to all the nodes

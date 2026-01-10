@@ -19,19 +19,48 @@ __global__ void vector_dot_kernel(
     int n
 )
 {
+  extern __shared__ double s_data[];
+
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int lane = threadIdx.x % 32;
+  int warp_id = threadIdx.x / 32;
+
+  // Initialize shared memory for this warp
+  if (lane == 0) {
+    s_data[warp_id] = 0.0;
+  }
+  __syncthreads();
+
+  double val = 0.0;
   if (idx < n) {
-    int lane = threadIdx.x % 32;
+    val = a[idx] * b[idx];
+  }
 
-    double val = a[idx] * b[idx];
+  // Warp-level reduction
+  for (int offset = 16; offset > 0; offset /= 2) {
+    val += __shfl_down_sync(0xFFFFFFFF, val, offset);
+  }
 
-    // Warp-level reduction
-    for (int offset = 16; offset > 0; offset /= 2) {
-      val += __shfl_down_sync(0xFFFFFFFF, val, offset);
+  // Lane 0 adds to shared memory
+  if (lane == 0) {
+    s_data[warp_id] += val;
+  }
+  __syncthreads();
+
+  // Block-level reduction: first warp reduces all warp results
+  if (warp_id == 0) {
+    double block_sum = 0.0;
+    if (threadIdx.x < (blockDim.x + 31) / 32) {  // Number of warps
+      block_sum = s_data[threadIdx.x];
     }
 
+    for (int offset = 16; offset > 0; offset /= 2) {
+      block_sum += __shfl_down_sync(0xFFFFFFFF, block_sum, offset);
+    }
+
+    // Lane 0 writes the final result
     if (lane == 0) {
-      atomicAdd((unsigned long long*)&partial_dot[blockIdx.x], __double_as_longlong(val));
+      partial_dot[blockIdx.x] = block_sum;
     }
   }
 }
@@ -42,19 +71,48 @@ __global__ void vector_norm_kernel(
     int n
 )
 {
+  extern __shared__ double s_data[];
+
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int lane = threadIdx.x % 32;
+  int warp_id = threadIdx.x / 32;
+
+  // Initialize shared memory for this warp
+  if (lane == 0) {
+    s_data[warp_id] = 0.0;
+  }
+  __syncthreads();
+
+  double val = 0.0;
   if (idx < n) {
-    int lane = threadIdx.x % 32;
+    val = x[idx] * x[idx];
+  }
 
-    double val = x[idx] * x[idx];
+  // Warp-level reduction
+  for (int offset = 16; offset > 0; offset /= 2) {
+    val += __shfl_down_sync(0xFFFFFFFF, val, offset);
+  }
 
-    // Warp-level reduction
-    for (int offset = 16; offset > 0; offset /= 2) {
-      val += __shfl_down_sync(0xFFFFFFFF, val, offset);
+  // Lane 0 adds to shared memory
+  if (lane == 0) {
+    s_data[warp_id] += val;
+  }
+  __syncthreads();
+
+  // Block-level reduction: first warp reduces all warp results
+  if (warp_id == 0) {
+    double block_sum = 0.0;
+    if (threadIdx.x < (blockDim.x + 31) / 32) {  // Number of warps
+      block_sum = s_data[threadIdx.x];
     }
 
+    for (int offset = 16; offset > 0; offset /= 2) {
+      block_sum += __shfl_down_sync(0xFFFFFFFF, block_sum, offset);
+    }
+
+    // Lane 0 writes the final result
     if (lane == 0) {
-      atomicAdd((unsigned long long*)&partial_norm[blockIdx.x], __double_as_longlong(val));
+      partial_norm[blockIdx.x] = block_sum;
     }
   }
 }
@@ -125,9 +183,17 @@ public:
 
   // Temporary vectors (for iterations)
   double* d_r;             // Residual
-  double* d_p;             // Search direction
-  double* d_Ap;            // A * p (matrix-vector product)
+  double* d_p;             // Search direction (CG) / p (BiCGSTAB)
+  double* d_Ap;            // A * p (matrix-vector product) / v (BiCGSTAB)
   double* d_temp;          // Temporary vector for SpMV output
+
+  // BiCGSTAB-specific vectors
+  double* d_r_shadow;      // Shadow residual (r̂), fixed at initial residual
+  double* d_s;             // Intermediate residual
+  double* d_t;             // A * shat
+  double* d_shat;          // Preconditioned s
+  double* d_phat;          // Preconditioned p
+  double* d_v;             // A-conjugate direction
 
   // cuSPARSE buffer
   void* d_spmv_buffer;     // Workspace for cuSPARSE SpMV
@@ -161,12 +227,18 @@ public:
       d_p(nullptr),
       d_Ap(nullptr),
       d_temp(nullptr),
+      d_r_shadow(nullptr),
+      d_s(nullptr),
+      d_t(nullptr),
+      d_shat(nullptr),
+      d_phat(nullptr),
+      d_v(nullptr),
       d_spmv_buffer(nullptr),
       m_spmv_buffer_size(0),
-      m_solver_type(IterativeSolverType::CONJUGATE_GRADIENT),
+      m_solver_type(IterativeSolverType::BICGSTAB),  // BiCGSTAB handles indefinite MNA matrices
       m_use_preconditioner(true),
       m_mixed_precision(true),
-      m_max_iterations(500),
+      m_max_iterations(1000),  // Increase iterations for BiCGSTAB
       m_tolerance(1e-6f),
       m_iterations(0),
       m_initial_residual(0.0),
@@ -195,6 +267,7 @@ public:
 
   // Iterative solvers
   bool SolveCG(int n);
+  bool SolveBiCGSTAB(int n);
 
   // Matrix-vector operations
   bool MatVecMul(const double* d_x, double* d_y, int n);
@@ -235,9 +308,21 @@ bool GPUSparseSolver::Solve(const CSRMatrix& G,
   std::cout << "\n=== GPU Iterative Solver ===" << std::endl;
   std::cout << "Matrix size: " << n << " x " << n << std::endl;
   std::cout << "Non-zeros: " << G.nnz << std::endl;
-  std::cout << "Solver type: Conjugate Gradient" << std::endl;
+
+  // Display solver type
+  switch (pimpl->m_solver_type) {
+    case IterativeSolverType::CONJUGATE_GRADIENT:
+      std::cout << "Solver type: Conjugate Gradient" << std::endl;
+      break;
+    case IterativeSolverType::BICGSTAB:
+      std::cout << "Solver type: BiCGSTAB (Bi-Conjugate Gradient Stabilized)" << std::endl;
+      break;
+    case IterativeSolverType::GMRES:
+      std::cout << "Solver type: GMRES" << std::endl;
+      break;
+  }
+
   std::cout << "Preconditioner: " << (pimpl->m_use_preconditioner ? "Jacobi" : "None") << std::endl;
-  std::cout << "Mixed precision: " << (pimpl->m_mixed_precision ? "Yes" : "No") << std::endl;
   std::cout << "Tolerance: " << tolerance << std::endl;
   std::cout << "Max iterations: " << max_iterations << std::endl;
 
@@ -250,8 +335,19 @@ bool GPUSparseSolver::Solve(const CSRMatrix& G,
   // Upload vectors
   pimpl->UploadVectors(J, V, n);
 
-  // Solve using Conjugate Gradient
-  bool success = pimpl->SolveCG(n);
+  // Solve using selected algorithm
+  bool success = false;
+  switch (pimpl->m_solver_type) {
+    case IterativeSolverType::CONJUGATE_GRADIENT:
+      success = pimpl->SolveCG(n);
+      break;
+    case IterativeSolverType::BICGSTAB:
+      success = pimpl->SolveBiCGSTAB(n);
+      break;
+    case IterativeSolverType::GMRES:
+      std::cerr << "ERROR: GMRES not yet implemented" << std::endl;
+      break;
+  }
 
   // Download solution
   pimpl->DownloadVectors(V, n);
@@ -419,6 +515,12 @@ void GPUSparseSolverImpl::Cleanup() {
   CudaUtils::FreeDevice(d_p);
   CudaUtils::FreeDevice(d_Ap);
   CudaUtils::FreeDevice(d_temp);
+  CudaUtils::FreeDevice(d_r_shadow);
+  CudaUtils::FreeDevice(d_s);
+  CudaUtils::FreeDevice(d_t);
+  CudaUtils::FreeDevice(d_shat);
+  CudaUtils::FreeDevice(d_phat);
+  CudaUtils::FreeDevice(d_v);
 
   // Free cuSPARSE buffer
   if (d_spmv_buffer != nullptr) {
@@ -447,6 +549,14 @@ bool GPUSparseSolverImpl::AllocateDeviceMemory(int n, int nnz) {
   d_Ap = static_cast<double*>(CudaUtils::AllocateDevice(n * sizeof(double)));
   d_temp = static_cast<double*>(CudaUtils::AllocateDevice(n * sizeof(double)));
 
+  // BiCGSTAB-specific vectors
+  d_r_shadow = static_cast<double*>(CudaUtils::AllocateDevice(n * sizeof(double)));
+  d_s = static_cast<double*>(CudaUtils::AllocateDevice(n * sizeof(double)));
+  d_t = static_cast<double*>(CudaUtils::AllocateDevice(n * sizeof(double)));
+  d_shat = static_cast<double*>(CudaUtils::AllocateDevice(n * sizeof(double)));
+  d_phat = static_cast<double*>(CudaUtils::AllocateDevice(n * sizeof(double)));
+  d_v = static_cast<double*>(CudaUtils::AllocateDevice(n * sizeof(double)));
+
   // Preconditioner
   if (m_use_preconditioner) {
     d_M_inv = static_cast<double*>(CudaUtils::AllocateDevice(n * sizeof(double)));
@@ -468,17 +578,36 @@ void GPUSparseSolverImpl::UploadVectors(const std::vector<double>& J,
   std::cout << "  UploadVectors: d_b=" << d_b << ", d_x=" << d_x << std::endl;
 
   // Upload RHS vector J
+  std::cout << "  UploadVectors: uploading J (first 5 values = [" << J[0] << " " << J[1] << " " << J[2] << " " << J[3] << " " << J[4] << "])" << std::endl;
+  std::cout << "  UploadVectors: uploading to d_b=" << d_b << std::endl;
   CudaUtils::CopyToDevice(d_b, J.data(), n * sizeof(double));
+  CUDA_CHECK(cudaDeviceSynchronize());
+  std::cout << "  UploadVectors: upload completed" << std::endl;
 
   // Verify upload by copying back
-  std::vector<double> verify(n);
+  std::vector<double> verify(n, 888.0);  // Initialize to known value
+  std::cout << "  Before CopyToHost: verify first 5 = [" << verify[0] << " " << verify[1] << " " << verify[2] << " " << verify[3] << " " << verify[4] << "]" << std::endl;
   CudaUtils::CopyToHost(verify.data(), d_b, n * sizeof(double));
+
+  // Synchronize to ensure copy completed
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  std::cout << "  After CopyToHost: verify first 5 = [" << verify[0] << " " << verify[1] << " " << verify[2] << " " << verify[3] << " " << verify[4] << "]" << std::endl;
+  std::cout << "  After CopyToHost: verify last 5 = [" << verify[n-5] << " " << verify[n-4] << " " << verify[n-3] << " " << verify[n-2] << " " << verify[n-1] << "]" << std::endl;
+
   double verify_norm = 0.0;
   for (int i = 0; i < n; ++i) {
     verify_norm += verify[i] * verify[i];
   }
   verify_norm = std::sqrt(verify_norm);
   std::cout << "  After upload+download: ||verify|| = " << verify_norm << " (should be ~1.56)" << std::endl;
+
+  // SECOND verify immediately after - to catch if d_b is being modified
+  std::vector<double> verify2(5, 999.0);  // Initialize to known value
+  std::cout << "  Before cudaMemcpy: verify2 = [" << verify2[0] << " " << verify2[1] << " " << verify2[2] << " " << verify2[3] << " " << verify2[4] << "]" << std::endl;
+  CUDA_CHECK(cudaMemcpy(verify2.data(), d_b, 5 * sizeof(double), cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaDeviceSynchronize());
+  std::cout << "  After cudaMemcpy: verify2 = [" << verify2[0] << " " << verify2[1] << " " << verify2[2] << " " << verify2[3] << " " << verify2[4] << "]" << std::endl;
 
   // Upload initial guess V (if provided, otherwise zeros)
   if (!V.empty()) {
@@ -548,17 +677,30 @@ bool GPUSparseSolverImpl::MatVecMul(const double* d_x, double* d_y, int n) {
 }
 
 double GPUSparseSolverImpl::VectorNorm(const double* d_vec, int n) {
+  std::cout << "  VectorNorm ENTER: d_vec=" << d_vec << ", n=" << n << std::endl;
+  std::cout << "  VectorNorm: d_b member=" << d_b << " (for comparison)" << std::endl;
+
   // Compute ||vec||_2
   const int threads_per_block = 256;
   const int blocks = (n + threads_per_block - 1) / threads_per_block;
 
-  // Debug: Print pointer
-  std::cout << "  VectorNorm: d_vec pointer = " << d_vec << std::endl;
-
-  // Debug: Read first few values of input vector
-  std::vector<double> input_sample(5);
-  CUDA_CHECK(cudaMemcpy(input_sample.data(), d_vec, 5 * sizeof(double), cudaMemcpyDeviceToHost));
-  std::cout << "  VectorNorm: d_vec first 5 values = [" << input_sample[0] << " " << input_sample[1] << " " << input_sample[2] << " " << input_sample[3] << " " << input_sample[4] << "]" << std::endl;
+  try {
+    // Debug: Read first few and last few values of input vector
+    std::vector<double> input_sample_first5(5);
+    std::vector<double> input_sample_last5(5);
+    cudaError_t err = cudaMemcpy(input_sample_first5.data(), d_vec, 5 * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaError_t err2 = cudaMemcpy(input_sample_last5.data(), d_vec + n - 5, 5 * sizeof(double), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess || err2 != cudaSuccess) {
+      std::cout << "  VectorNorm: cudaMemcpy FAILED - " << cudaGetErrorString(err) << ", " << cudaGetErrorString(err2) << std::endl;
+    } else {
+      std::cout << "  VectorNorm: d_vec first 5 = [" << input_sample_first5[0] << " " << input_sample_first5[1] << " "
+                << input_sample_first5[2] << " " << input_sample_first5[3] << " " << input_sample_first5[4] << "]" << std::endl;
+      std::cout << "  VectorNorm: d_vec last 5 = [" << input_sample_last5[0] << " " << input_sample_last5[1] << " "
+                << input_sample_last5[2] << " " << input_sample_last5[3] << " " << input_sample_last5[4] << "]" << std::endl;
+    }
+  } catch (const std::exception& e) {
+    std::cout << "  VectorNorm: EXCEPTION during debug output - " << e.what() << std::endl;
+  }
 
   // Use pinned host memory for partial results
   double* h_partial_norm;
@@ -574,8 +716,11 @@ double GPUSparseSolverImpl::VectorNorm(const double* d_vec, int n) {
   // Copy zeros to device
   CUDA_CHECK(cudaMemcpy(d_partial_norm, h_partial_norm, blocks * sizeof(double), cudaMemcpyHostToDevice));
 
-  // Launch kernel
-  vector_norm_kernel<<<blocks, threads_per_block>>>(d_vec, d_partial_norm, n);
+  // Launch kernel with shared memory for warp-level reduction
+  // Each block has (threads_per_block / 32) warps, each warp needs 1 double
+  int warps_per_block = (threads_per_block + 31) / 32;
+  size_t shared_mem_size = warps_per_block * sizeof(double);
+  vector_norm_kernel<<<blocks, threads_per_block, shared_mem_size>>>(d_vec, d_partial_norm, n);
   CUDA_CHECK_LAST_ERROR();
 
   // Synchronize
@@ -612,8 +757,10 @@ double GPUSparseSolverImpl::VectorDot(const double* d_a, const double* d_b, int 
   // Copy zeros to device
   CUDA_CHECK(cudaMemcpy(d_partial_dot, h_partial_dot, blocks * sizeof(double), cudaMemcpyHostToDevice));
 
-  // Launch kernel
-  vector_dot_kernel<<<blocks, threads_per_block>>>(d_a, d_b, d_partial_dot, n);
+  // Launch kernel with shared memory for warp-level reduction
+  int warps_per_block = (threads_per_block + 31) / 32;
+  size_t shared_mem_size = warps_per_block * sizeof(double);
+  vector_dot_kernel<<<blocks, threads_per_block, shared_mem_size>>>(d_a, d_b, d_partial_dot, n);
   CUDA_CHECK_LAST_ERROR();
 
   // Synchronize
@@ -715,6 +862,15 @@ bool GPUSparseSolverImpl::SolveCG(int n) {
   // Debug: Check d_b pointer
   std::cout << "  SolveCG: d_b pointer = " << d_b << std::endl;
 
+  // Debug: Read d_b directly BEFORE calling VectorNorm
+  // Check last 5 values where C4 bumps are
+  std::vector<double> direct_read_last5(5);
+  CUDA_CHECK(cudaMemcpy(direct_read_last5.data(), d_b + n - 5, 5 * sizeof(double), cudaMemcpyDeviceToHost));
+  std::cout << "  SolveCG: direct read from d_b (last 5) BEFORE VectorNorm = ["
+            << direct_read_last5[0] << " " << direct_read_last5[1] << " "
+            << direct_read_last5[2] << " " << direct_read_last5[3] << " "
+            << direct_read_last5[4] << "]" << std::endl;
+
   // Debug: Check that RHS (d_b) was uploaded correctly
   double b_norm = VectorNorm(d_b, n);
   std::cout << "  DEBUG: ||b|| = " << b_norm << " (should be ~1.1)" << std::endl;
@@ -804,6 +960,174 @@ bool GPUSparseSolverImpl::SolveCG(int n) {
   }
 
   m_residual_norm = VectorNorm(d_r, n);
+  std::cout << "  WARNING: Did not converge in " << m_max_iterations
+            << " iterations. Final residual: " << m_residual_norm << std::endl;
+
+  return false;
+}
+
+// =============================================================================
+// BiCGSTAB Solver (Bi-Conjugate Gradient Stabilized)
+// =============================================================================
+
+bool GPUSparseSolverImpl::SolveBiCGSTAB(int n) {
+  std::cout << "=== GPU BiCGSTAB Solver ===" << std::endl;
+  CudaTimer timer;
+
+  // Initialize x = 0 (already done)
+  // r0 = b - Ax0 = b (since x0 = 0)
+  VectorCopy(d_b, d_r, n);              // r = b
+
+  // r̂0 = r (shadow residual, stays constant throughout)
+  VectorCopy(d_r, d_r_shadow, n);      // r̂ = r
+
+  double r_shadow_dot_r = VectorDot(d_r_shadow, d_r, n);
+  double rho = r_shadow_dot_r;
+  double alpha = 1.0;
+  double omega = 1.0;
+
+  // v0 = 0, p0 = 0
+  cudaMemset(d_v, 0, n * sizeof(double));
+  cudaMemset(d_p, 0, n * sizeof(double));
+
+  m_initial_residual = VectorNorm(d_r, n);
+  std::cout << "  Initial residual: " << m_initial_residual << std::endl;
+
+  if (m_initial_residual < m_tolerance) {
+    std::cout << "  Initial residual is below tolerance. Solution is trivial (x=0)." << std::endl;
+    m_residual_norm = m_initial_residual;
+    m_iterations = 0;
+    return true;
+  }
+
+  const double tolerance_sq = m_tolerance * m_tolerance;
+
+  for (int iter = 1; iter <= m_max_iterations; ++iter) {
+    double rho_old = rho;
+    rho = VectorDot(d_r_shadow, d_r, n);
+
+    // Check for breakdown
+    if (std::abs(rho) < 1e-30) {
+      std::cerr << "  ERROR: BiCGSTAB breakdown (rho = 0)" << std::endl;
+      return false;
+    }
+
+    double beta = (rho / rho_old) * (alpha / omega);
+
+    // p = r + beta * (p - omega * v)
+    // First: p = p - omega * v
+    VectorAXPY(-omega, d_v, d_p, n);
+    // Then: p = r + beta * p
+    VectorScale(beta, d_p, n);
+    VectorAXPY(1.0, d_r, d_p, n);
+
+    // Preconditioning: phat = M^-1 * p
+    if (m_use_preconditioner) {
+      if (!ApplyJacobiPreconditioner(d_p, d_phat, n)) {
+        std::cerr << "  ERROR: Preconditioner failed" << std::endl;
+        return false;
+      }
+    } else {
+      VectorCopy(d_p, d_phat, n);
+    }
+
+    // v = A * phat
+    if (!MatVecMul(d_phat, d_v, n)) {
+      std::cerr << "  ERROR: MatVecMul failed for v" << std::endl;
+      return false;
+    }
+
+    // r_shadow_dot_v = (r̂, v)
+    double r_shadow_dot_v = VectorDot(d_r_shadow, d_v, n);
+
+    // Check for breakdown
+    if (std::abs(r_shadow_dot_v) < 1e-30) {
+      std::cerr << "  ERROR: BiCGSTAB breakdown (r_shadow_dot_v = 0)" << std::endl;
+      return false;
+    }
+
+    alpha = rho / r_shadow_dot_v;
+
+    // s = r - alpha * v
+    VectorCopy(d_r, d_s, n);
+    VectorAXPY(-alpha, d_v, d_s, n);
+
+    double s_norm = VectorNorm(d_s, n);
+
+    // Check if s is small enough
+    if (s_norm < m_tolerance) {
+      // x = x + alpha * phat
+      VectorAXPY(alpha, d_phat, d_x, n);
+      m_residual_norm = s_norm;
+      m_iterations = iter;
+      std::cout << "  Converged in " << iter << " iterations (s small)" << std::endl;
+      return true;
+    }
+
+    // Preconditioning: shat = M^-1 * s
+    if (m_use_preconditioner) {
+      if (!ApplyJacobiPreconditioner(d_s, d_shat, n)) {
+        std::cerr << "  ERROR: Preconditioner failed for shat" << std::endl;
+        return false;
+      }
+    } else {
+      VectorCopy(d_s, d_shat, n);
+    }
+
+    // t = A * shat
+    if (!MatVecMul(d_shat, d_t, n)) {
+      std::cerr << "  ERROR: MatVecMul failed for t" << std::endl;
+      return false;
+    }
+
+    // omega = (t, s) / (t, t)
+    double t_dot_s = VectorDot(d_t, d_s, n);
+    double t_dot_t = VectorDot(d_t, d_t, n);
+
+    // Check for breakdown
+    if (std::abs(t_dot_t) < 1e-30) {
+      std::cerr << "  ERROR: BiCGSTAB breakdown (t_dot_t = 0)" << std::endl;
+      return false;
+    }
+
+    omega = t_dot_s / t_dot_t;
+
+    // x = x + alpha * phat + omega * shat
+    VectorAXPY(alpha, d_phat, d_x, n);
+    VectorAXPY(omega, d_shat, d_x, n);
+
+    // r = s - omega * t
+    VectorCopy(d_s, d_r, n);
+    VectorAXPY(-omega, d_t, d_r, n);
+
+    m_residual_norm = VectorNorm(d_r, n);
+
+    // Detailed debug output for first 20 iterations and every 50th iteration
+    if (iter <= 20 || iter % 50 == 0) {
+      std::cout << "  Iteration " << iter << ": residual=" << m_residual_norm
+                << ", rho=" << rho
+                << ", alpha=" << alpha
+                << ", beta=" << beta
+                << ", omega=" << omega
+                << ", s_norm=" << s_norm
+                << std::endl;
+    } else if (iter % 10 == 0) {
+      std::cout << "  Iteration " << iter << ": residual = " << m_residual_norm << std::endl;
+    }
+
+    if (m_residual_norm < m_tolerance) {
+      m_iterations = iter;
+      std::cout << "  Converged in " << iter << " iterations" << std::endl;
+      return true;
+    }
+
+    // Check for stagnation
+    if (std::abs(omega) < 1e-30) {
+      std::cerr << "  ERROR: BiCGSTAB breakdown (omega = 0)" << std::endl;
+      return false;
+    }
+  }
+
   std::cout << "  WARNING: Did not converge in " << m_max_iterations
             << " iterations. Final residual: " << m_residual_norm << std::endl;
 

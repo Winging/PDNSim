@@ -80,7 +80,7 @@ class IRSolver
     ReadResData();
     CreateGmat();
     CreateJ();
-    AddC4Bump();
+    AddC4Bump();  // Always use MNA formulation (works with SuperLU)
     m_Gmat->GenerateCSCMatrix();
 #ifdef HAS_CUDA
     // Optionally convert to GPU format for accelerated solving
@@ -174,8 +174,14 @@ class IRSolver
   std::vector<std::tuple<int, double, double>> m_layer_res;
   //! Locations of the C4 bumps in the G matrix
   std::vector<std::pair<NodeIdx,double>>         m_C4Nodes;
-  //! Function to add C4 bumps to the G matrix
+  //! Function to add C4 bumps to the G matrix (MNA formulation with voltage source constraints)
   bool                                           AddC4Bump();
+  //! Function to add C4 bumps using Norton equivalents (current sources with parallel resistance)
+  // This makes the matrix SPD for CG solver
+  bool                                           AddC4BumpNorton();
+  //! Norton equivalent resistance (ohms) - converts voltage sources to current sources
+  // Should be much smaller than grid resistances (~100 ohms) but large enough for numerical stability
+  double                                         m_norton_resistance{0.1};  // 0.1 ohms << ~100 ohm grid resistance
   //! Function that parses the Vsrc file
   void                                           ReadC4Data();
   void                                           ReadResData();
