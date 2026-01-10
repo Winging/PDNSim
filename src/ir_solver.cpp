@@ -47,6 +47,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <Eigen/Sparse>
 #include <Eigen/SparseLU>
+#include "slu_ddefs.h"  // SuperLU double precision definitions
 #include "opendb/db.h"
 #include "ir_solver.h"
 #include "node.h"
@@ -127,7 +128,14 @@ void IRSolver::SolveIR()
   int m = Gmat->num_rows;
   int n = Gmat->num_cols;
 
+
   vector<double> J = GetJ();
+
+  // Debug: Check if all currents are zero
+  double total_current = 0.0;
+  for (int i = 0; i < n; i++) {
+    total_current += fabs(J[i]);
+  }
 
   // Result vector (voltages)
   vector<double> V;
@@ -139,7 +147,6 @@ void IRSolver::SolveIR()
   // Try GPU solve if enabled
   if (m_use_gpu_assembly && m_gpu_gmat != nullptr) {
     try {
-      std::cout << "\n=== Using GPU Iterative Solver ===" << std::endl;
 
       // Create GPU solver if not exists
       if (m_gpu_solver == nullptr) {
@@ -188,7 +195,6 @@ void IRSolver::SolveIR()
 
   // CPU solve (either as fallback or primary)
   if (!gpu_solve_success) {
-    std::cout << "\n=== Using CPU SparseLU Solver ===" << std::endl;
 
     // Fill A matrix for Eigen
     double* values = &(Gmat->values[0]);
@@ -209,29 +215,78 @@ void IRSolver::SolveIR()
     string s = "Starting PDN IR analysis";
     std::cout << "INFO: " << s << std::endl;
 
+    // Debug: Check matrix diagonal and C4 rows
+    int zero_diagonal_count = 0;
+    double min_diagonal = 1e300;
+    double max_diagonal = -1e300;
+    int num_c4 = m_C4Nodes.size();
+    for (int i = 0; i < n; i++) {
+      // Find diagonal entry in CSC format
+      bool has_diagonal = false;
+      for (int j = col_ptr[i]; j < col_ptr[i+1]; j++) {
+        if (row_idx[j] == i) {
+          double diag_val = values[j];
+          has_diagonal = true;
+          if (fabs(diag_val) < 1e-10) {
+            zero_diagonal_count++;
+          }
+          if (fabs(diag_val) < min_diagonal) min_diagonal = fabs(diag_val);
+          if (fabs(diag_val) > max_diagonal) max_diagonal = fabs(diag_val);
+          break;
+        }
+      }
+      // Check C4 rows specifically
+      if (i >= m_Gmat->GetNumNodes()) {
+        int nnz_in_row = 0;
+        for (int j = col_ptr[i]; j < col_ptr[i+1]; j++) {
+          nnz_in_row++;
+        }
+      }
+    }
+
     solver.compute(A);
     if(solver.info()!=Success) {
-      // decomposition failed
-      string s = "LU factorization of conductance matrix failed";
-      std::cerr << "ERROR: " << s << std::endl;
-      return;
-    }
+      // decomposition failed - fallback to SuperLU
+      std::cerr << "WARNING: Eigen LU factorization failed (info=" << solver.info() << ")" << std::endl;
+      std::cout << "INFO: Falling back to SuperLU solver..." << std::endl;
 
-    x = solver.solve(b);
-    if(solver.info()!=Success) {
-      // solving failed
-      string s = "Sparse solver fails in IR analysis";
-      std::cerr << "ERROR: " << s << std::endl;
-      return;
-    }
+      // Try SuperLU as fallback
+      if (!SolveIRSuperLU(V)) {
+        std::cerr << "ERROR: Both Eigen and SuperLU solvers failed" << std::endl;
+        return;
+      }
 
-    // Copy Eigen result to V vector
-    for (int i = 0; i < n; ++i) {
-      V[i] = x(i);
-    }
+      // SuperLU succeeded, skip the rest of Eigen-specific code
+      s = "Completed PDN IR analysis with SuperLU";
+      std::cout << "INFO: " << s << std::endl;
+      gpu_solve_success = false;  // Mark that we didn't use GPU
+    } else {
+      // Eigen decomposition succeeded, now solve
+      x = solver.solve(b);
+      if(solver.info()!=Success) {
+        // solving failed - try SuperLU fallback
+        std::cerr << "WARNING: Eigen solve failed (info=" << solver.info() << ")" << std::endl;
+        std::cout << "INFO: Falling back to SuperLU solver..." << std::endl;
 
-    s = "Completed PDN IR analysis";
-    std::cout << "INFO: " << s << std::endl;
+        if (!SolveIRSuperLU(V)) {
+          std::cerr << "ERROR: Both Eigen and SuperLU solvers failed" << std::endl;
+          return;
+        }
+
+        s = "Completed PDN IR analysis with SuperLU";
+        std::cout << "INFO: " << s << std::endl;
+        gpu_solve_success = false;
+      } else {
+        // Eigen solve succeeded
+        // Copy Eigen result to V vector
+        for (int i = 0; i < n; ++i) {
+          V[i] = x(i);
+        }
+
+        s = "Completed PDN IR analysis";
+        std::cout << "INFO: " << s << std::endl;
+      }
+    }
   }
   ofstream ir_report;
   ir_report.open (m_out_file);
@@ -267,6 +322,173 @@ void IRSolver::SolveIR()
   ir_report<<endl;
   ir_report.close();
   avg_voltage = sum_volt / num_nodes;
+}
+
+//! Function to solve for IR drop using native SuperLU
+/*!
+ * This function uses SuperLU's dgssv() to solve the linear system.
+ * SuperLU handles the MNA matrix structure better than Eigen for circuits with voltage sources.
+ * \param V Reference to vector where voltages will be stored
+ * \return true if solve succeeded, false otherwise
+*/
+bool IRSolver::SolveIRSuperLU(std::vector<double>& V)
+{
+  if(!m_connection) {
+    cout<<"WARNING: Powergrid is not connected to all instances,"
+        <<"IR Solver may not be accurate, LVS may also fail."<<endl;
+  }
+
+  // Get matrix and vector data
+  CscMatrix* Gmat = m_Gmat->GetGMat();
+  int m = Gmat->num_rows;
+  int n = Gmat->num_cols;
+  int nnz = Gmat->nnz;
+
+
+  // Debug: Check which nodes have zero diagonal (disconnected)
+  std::vector<int> disconnected_nodes;
+  int num_regular_nodes = m_Gmat->GetNumNodes();
+  double* mat_values  = &(Gmat->values[0]);
+  int*    mat_row_idx = &(Gmat->row_idx[0]);
+  int*    mat_col_ptr = &(Gmat->col_ptr[0]);
+
+  for (int i = 0; i < num_regular_nodes; i++) {  // Only check grid nodes, not C4 nodes
+    bool found_diag = false;
+    for (int j = mat_col_ptr[i]; j < mat_col_ptr[i+1]; j++) {
+      if (mat_row_idx[j] == i) {
+        found_diag = true;
+        if (fabs(mat_values[j]) < 1e-10) {  // Zero or near-zero diagonal
+          disconnected_nodes.push_back(i);
+        }
+        break;
+      }
+    }
+    if (!found_diag) {
+      disconnected_nodes.push_back(i);
+    }
+  }
+
+  if (!disconnected_nodes.empty()) {
+    for (int i = 0; i < std::min(10, (int)disconnected_nodes.size()); i++) {
+      Node* node = m_Gmat->GetNode(disconnected_nodes[i]);
+      if (node) {
+        NodeLoc loc = node->GetLoc();
+        std::cout << "  Node " << disconnected_nodes[i] << ": layer=" << node->GetLayerNum()
+                  << ", loc=(" << loc.first << "," << loc.second << ")" << std::endl;
+      }
+    }
+    if (disconnected_nodes.size() > 10) {
+      std::cout << "  ... and " << (disconnected_nodes.size() - 10) << " more" << std::endl;
+    }
+  } else {
+  }
+
+  // Debug: Check specific problematic nodes
+  for (int i = 0; i < std::min(20, num_regular_nodes); i++) {
+    Node* node = m_Gmat->GetNode(i);
+    if (node) {
+      NodeLoc loc = node->GetLoc();
+      int num_connections = 0;
+      for (int j = mat_col_ptr[i]; j < mat_col_ptr[i+1]; j++) {
+        if (fabs(mat_values[j]) > 1e-10) {
+          num_connections++;
+        }
+      }
+      std::cout << "  Node " << i << ": layer=" << node->GetLayerNum()
+                << ", loc=(" << loc.first << "," << loc.second
+                << "), connections=" << num_connections << std::endl;
+    }
+  }
+
+  // Get current vector (RHS)
+  vector<double> J = GetJ();
+  double* rhs = &J[0];
+
+  // Setup SuperLU data structures
+  SuperMatrix A, L, U, B;
+  SuperLUStat_t stat;
+  superlu_options_t options;
+  int nrhs = 1;
+  int info;
+
+  // Row and column permutations
+  int *perm_r = nullptr;
+  int *perm_c = nullptr;
+
+  // Allocate permutation arrays
+  perm_r = (int*) intMalloc(m);
+  if (perm_r == nullptr) {
+    std::cerr << "ERROR: Malloc fails for perm_r[]" << std::endl;
+    return false;
+  }
+
+  perm_c = (int*) intMalloc(n);
+  if (perm_c == nullptr) {
+    std::cerr << "ERROR: Malloc fails for perm_c[]" << std::endl;
+    SUPERLU_FREE(perm_r);
+    return false;
+  }
+
+  // Create SuperLU matrix in CSC format
+  double* values  = &(Gmat->values[0]);
+  int*    row_idx = &(Gmat->row_idx[0]);
+  int*    col_ptr = &(Gmat->col_ptr[0]);
+
+  dCreate_CompCol_Matrix(&A, m, n, nnz, values, row_idx, col_ptr,
+                         SLU_NC, SLU_D, SLU_GE);
+
+  // Create RHS matrix
+  dCreate_Dense_Matrix(&B, m, nrhs, rhs, m, SLU_DN, SLU_D, SLU_GE);
+
+  // Set default SuperLU options
+  set_default_options(&options);
+  options.ColPerm = COLAMD;  // Column permutation
+
+  // Initialize statistics
+  StatInit(&stat);
+
+  std::cout << "INFO: SuperLU begin solving" << std::endl;
+
+  // Solve the linear system using dgssv (driver routine)
+  dgssv(&options, &A, perm_c, perm_r, &L, &U, &B, &stat, &info);
+
+  if (info != 0) {
+    std::cerr << "ERROR: SuperLU solve failed with info = " << info << std::endl;
+
+    // Cleanup
+    Destroy_SuperMatrix_Store(&A);
+    Destroy_SuperMatrix_Store(&B);
+    Destroy_SuperNode_Matrix(&L);
+    Destroy_CompCol_Matrix(&U);
+    StatFree(&stat);
+    SUPERLU_FREE(perm_r);
+    SUPERLU_FREE(perm_c);
+
+    return false;
+  }
+
+  std::cout << "INFO: SuperLU finished solving" << std::endl;
+
+  // Extract solution from B matrix
+  DNformat* Bstore = (DNformat*) B.Store;
+  double* dp = (double*) Bstore->nzval;
+
+  // Copy solution to output vector
+  V.resize(n);
+  for (int i = 0; i < n; i++) {
+    V[i] = dp[i];
+  }
+
+  // Cleanup SuperLU data structures
+  Destroy_SuperMatrix_Store(&A);
+  Destroy_SuperMatrix_Store(&B);
+  Destroy_SuperNode_Matrix(&L);
+  Destroy_CompCol_Matrix(&U);
+  StatFree(&stat);
+  SUPERLU_FREE(perm_r);
+  SUPERLU_FREE(perm_c);
+
+  return true;
 }
 
 //! Function to add C4 bumps to the G matrix
@@ -366,8 +588,18 @@ bool IRSolver::CreateJ()
     int x, y;
     inst->getLocation(x, y);
     //cout << "Got location" <<endl;
-    int   l      = m_bottom_layer;  // atach to the bottom most routing layer
+    // Use layer 1 (metal 1) for instance attachment instead of m_bottom_layer
+    // This is the lowest routing layer in typical designs
+    int   l      = 1;  // attach to metal 1 (lowest routing layer)
     Node* node_J = m_Gmat->GetNode(x, y, l,true);
+
+    if (node_J == nullptr) {
+      stringstream s;
+      s << "Instance " << it->first << " at (" << x << "," << y << ") could not find node on layer " << l;
+      std::cerr << "WARNING: " << s.str() << " - skipping instance" << std::endl;
+      continue;
+    }
+
     NodeLoc node_loc = node_J->GetLoc();
     if( abs(node_loc.first - x) > m_node_density || abs(node_loc.second - y) > m_node_density ){
       stringstream s ;
@@ -479,6 +711,31 @@ void IRSolver::FindTopBottomPDNLayer() {
 
 void IRSolver::CreateNodes() {
   cout<<"Creating Nodes:     ";
+
+  // Debug: Count wires per layer before node creation
+  std::map<int, int> layer_wire_counts;
+  std::map<int, int> layer_via_counts;
+  for (auto wIter = m_power_wires.begin(); wIter != m_power_wires.end(); ++wIter) {
+    dbSBox* curWire = *wIter;
+    int l;
+    if (curWire->isVia()) {
+      dbVia* via = curWire->getBlockVia();
+      dbTechLayer* via_layer = via->getTopLayer();
+      l = via_layer->getRoutingLevel();
+      layer_via_counts[l]++;
+    } else {
+      dbTechLayer* wire_layer = curWire->getTechLayer();
+      l = wire_layer->getRoutingLevel();
+      layer_wire_counts[l]++;
+    }
+  }
+  for (auto const& [layer, count] : layer_wire_counts) {
+    std::cout << "  Layer " << layer << ": " << count << " wires" << std::endl;
+  }
+  for (auto const& [layer, count] : layer_via_counts) {
+    std::cout << "  Layer " << layer << ": " << count << " vias" << std::endl;
+  }
+
   int progress_wires=0;
   int progress_percent=1;
   //dbSet<dbSBox>::iterator wIter;
@@ -498,6 +755,20 @@ void IRSolver::CreateNodes() {
   }
   cout<<endl;
   CreateRDLNodes();
+
+  // Debug: Analyze node distribution across layers
+  std::map<int, int> layer_node_counts;
+  for (int i = 0; i < m_Gmat->GetNumNodes(); i++) {
+    Node* node = m_Gmat->GetNode(i);
+    if (node != nullptr) {
+      int layer = node->GetLayerNum();
+      layer_node_counts[layer]++;
+    }
+  }
+  for (auto const& [layer, count] : layer_node_counts) {
+    std::cout << "  Layer " << layer << ": " << count << " nodes" << std::endl;
+  }
+
   stringstream s ;
   s << "Number of nodes on net " << m_power_net <<" =" << m_Gmat->GetNumNodes();
   std::cout << "INFO: " << s.str() << std::endl;
@@ -600,35 +871,38 @@ void IRSolver::CreateStripeNodes(dbSBox* curWire) {
 
 void IRSolver::CreateViaEnclosureNode(dbTechLayer* layer, int x, int y, std::map<string, int> via_params_map, int via_layer) {
   int l = layer->getRoutingLevel();
+  // Skip via enclosure nodes on intermediate layers without wires (5, 6)
+  // Only create via enclosures on bottom and top layers where there are wires
+  if (m_bottom_layer != l && l != m_top_layer) {
+    return;  // Don't create via enclosure nodes on intermediate layers
+  }
   int x_loc1, x_loc2, y_loc1, y_loc2;
   dbTechLayerDir::Value layer_dir = layer->getDirection();
-  if (m_bottom_layer != l && l != m_top_layer) {//do not set for top and bottom layers
-    if (layer_dir == dbTechLayerDir::Value::HORIZONTAL) {
-      y_loc1 = y;
-      y_loc2 = y;
-      if (via_layer == 0) {
-        x_loc1 = x - (via_params_map["x_bottom_enclosure"] + via_params_map["x_cut_size"]/2);
-        x_loc2 = x + (via_params_map["x_bottom_enclosure"] + via_params_map["x_cut_size"]/2);
-      }
-      else  {
-        x_loc1 = x - (via_params_map["x_top_enclosure"] + via_params_map["x_cut_size"]/2);
-        x_loc2 = x + (via_params_map["x_top_enclosure"] + via_params_map["x_cut_size"]/2);
-      }
-    } else {
-      if (via_layer == 0) {
-        y_loc1 = y - (via_params_map["y_bottom_enclosure"] + via_params_map["y_cut_size"]/2);
-        y_loc2 = y + (via_params_map["y_bottom_enclosure"] + via_params_map["y_cut_size"]/2);
-      }
-      else {
-        y_loc1 = y - (via_params_map["y_top_enclosure"] + via_params_map["y_cut_size"]/2);
-        y_loc2 = y + (via_params_map["y_top_enclosure"] + via_params_map["y_cut_size"]/2);
-      }
-      x_loc1 = x;
-      x_loc2 = x;
+  if (layer_dir == dbTechLayerDir::Value::HORIZONTAL) {
+    y_loc1 = y;
+    y_loc2 = y;
+    if (via_layer == 0) {
+      x_loc1 = x - (via_params_map["x_bottom_enclosure"] + via_params_map["x_cut_size"]/2);
+      x_loc2 = x + (via_params_map["x_bottom_enclosure"] + via_params_map["x_cut_size"]/2);
     }
-    m_Gmat->SetNode(x_loc1, y_loc1, l, BBox(0, 0));
-    m_Gmat->SetNode(x_loc2, y_loc2, l, BBox(0, 0));
-}
+    else  {
+      x_loc1 = x - (via_params_map["x_top_enclosure"] + via_params_map["x_cut_size"]/2);
+      x_loc2 = x + (via_params_map["x_top_enclosure"] + via_params_map["x_cut_size"]/2);
+    }
+  } else {
+    if (via_layer == 0) {
+      y_loc1 = y - (via_params_map["y_bottom_enclosure"] + via_params_map["y_cut_size"]/2);
+      y_loc2 = y + (via_params_map["y_bottom_enclosure"] + via_params_map["y_cut_size"]/2);
+    }
+    else {
+      y_loc1 = y - (via_params_map["y_top_enclosure"] + via_params_map["y_cut_size"]/2);
+      y_loc2 = y + (via_params_map["y_top_enclosure"] + via_params_map["y_cut_size"]/2);
+    }
+    x_loc1 = x;
+    x_loc2 = x;
+  }
+  m_Gmat->SetNode(x_loc1, y_loc1, l, BBox(0, 0));
+  m_Gmat->SetNode(x_loc2, y_loc2, l, BBox(0, 0));
 }
 
 std::map<string, int> GetViaParams(dbVia* via) {
@@ -655,17 +929,27 @@ void IRSolver::CreateViaNodes(dbSBox* curWire) {
     via_params_map = GetViaParams(via);
   }
   else {
+    // Use default via parameters when not defined in LEF
+    // These are reasonable defaults for typical technology nodes
+    via_params_map["x_cut_size"] = 100;
+    via_params_map["y_cut_size"] = 100;
+    via_params_map["x_bottom_enclosure"] = 50;
+    via_params_map["y_bottom_enclosure"] = 50;
+    via_params_map["x_top_enclosure"] = 50;
+    via_params_map["y_top_enclosure"] = 50;
+    via_params_map["num_via_rows"] = 1;
+    via_params_map["num_via_cols"] = 1;
     stringstream s;
-    s<<"Via " << via->getName() << "does not have parameters defined"; 
-    std::cerr << "ERROR: " << s.str() << std::endl;
+    s<<"Via " << via->getName() << " does not have parameters defined - using defaults";
+    std::cerr << "WARNING: " << s.str() << std::endl;
   }
   int x, y;
   curWire->getViaXY(x, y);
-  // Create nodes for top layer of via
+  // Create nodes for bottom layer of via
   dbTechLayer* via_layer = via->getBottomLayer();
   CreateViaEnclosureNode(via_layer, x, y, via_params_map, 0);
   m_Gmat->SetNode(x, y, via_layer->getRoutingLevel(), BBox(0, 0));
-  // Create nodes for bottom layer of via
+  // Create nodes for top layer of via
   via_layer = via->getTopLayer();
   CreateViaEnclosureNode(via_layer, x, y, via_params_map, 1);
   m_Gmat->SetNode(x, y, via_layer->getRoutingLevel(), BBox(0, 0));
@@ -754,18 +1038,51 @@ bool IRSolver::CreateViaConnections(dbSBox* curWire) {
   curWire->getViaXY(x, y);
   dbTechLayer* via_bot_layer = via->getBottomLayer();
   dbTechLayer* via_top_layer = via->getTopLayer();
+  int bot_layer_num = via_bot_layer->getRoutingLevel();
+  int top_layer_num = via_top_layer->getRoutingLevel();
+
   Node* node_bot;
   Node* node_top;
   node_bot = GetViaNode(via_bot_layer, x, y);
   node_top = GetViaNode(via_top_layer, x, y);
-  double R = via_bot_layer->getUpperLayer()->getResistance();
-  R = R/(via_params_map["num_via_rows"] * via_params_map["num_via_cols"]);
+
+  // Debug: Check if nodes exist
   if (node_bot == nullptr || node_top == nullptr) {
     stringstream s;
     s<< "Null pointer received for an expected node at location: "<< x << "," << y;
     std::cerr << "ERROR: " << s.str() << std::endl;
     return false;
-  } 
+  }
+
+  // Get via resistance from layer resistance config
+  double R = 0.0;
+  for (const auto& layer_info : m_layer_res) {
+    int layer_num;
+    double per_unit_rho, via_R;
+    std::tie(layer_num, per_unit_rho, via_R) = layer_info;
+    if (layer_num == bot_layer_num) {
+      R = via_R;
+      break;
+    }
+  }
+
+  // If via resistance not found in config, try layer resistance
+  if (R <= 1e-15) {
+    R = via_bot_layer->getUpperLayer()->getResistance();
+  }
+
+  // If still 0, use default via resistance (typical values: 1-5 ohms)
+  if (R <= 1e-15) {
+    R = 3.0;  // Default via resistance in ohms
+  }
+
+  // Adjust for via array (check for division by zero)
+  int num_vias = via_params_map["num_via_rows"] * via_params_map["num_via_cols"];
+  if (num_vias > 0) {
+    R = R / num_vias;
+  }
+  // else: keep R as-is (shouldn't happen with proper via definitions)
+
   if(R <= 1e-15){ //if the resitance was not set.
     m_Gmat->SetConductance(node_bot, node_top, 0);
     if (!m_connection_only) {
@@ -800,40 +1117,42 @@ double IRSolver::GetLayerRho(dbTechLayer* via_layer) {
 bool IRSolver::CreateViaEnclosureConnections(dbTechLayer* via_layer, int x, int y,std::map<std::string, int> via_params_map, int via_layer_num) {
    dbTechLayerDir::Value layer_dir  = via_layer->getDirection();
    int l = via_layer->getRoutingLevel();
+   // Skip via enclosure connections on intermediate layers without wires
+   if (m_bottom_layer != l && l != m_top_layer) {
+     return true;  // Skip intermediate layers, but don't fail
+   }
    double rho = GetLayerRho(via_layer);
    if (rho == 0 && !m_connection_only) {
     stringstream s;
     s<< "Resistance of via layer " << via_layer->getName() << "not set in DB" ;
     std::cerr << "ERROR: " << s.str() << std::endl;
     return false;
-   } 
-   if(l != m_bottom_layer || l != m_top_layer) {
-     int x_loc1,x_loc2,y_loc1,y_loc2;
-     if (layer_dir == dbTechLayerDir::Value::HORIZONTAL) {
-       y_loc1 = y - via_params_map["y_cut_size"]/2;
-       y_loc2 = y + via_params_map["y_cut_size"]/2;
-       if(via_layer_num ==0) {
-       x_loc1 = x - (via_params_map["x_bottom_enclosure"] + via_params_map["x_cut_size"]/2);
-       x_loc2 = x + (via_params_map["x_bottom_enclosure"] + via_params_map["x_cut_size"]/2);
-       }
-       else {
-       x_loc1 = x - (via_params_map["x_top_enclosure"] + via_params_map["x_cut_size"]/2);
-       x_loc2 = x + (via_params_map["x_top_enclosure"] + via_params_map["x_cut_size"]/2);
-       }
-     } else {
-       if(via_layer_num ==0) {
-       y_loc1 = y - (via_params_map["y_bottom_enclosure"] + via_params_map["y_cut_size"]/2);
-       y_loc2 = y + (via_params_map["y_bottom_enclosure"] + via_params_map["y_cut_size"]/2);
-       } 
-       else {
-       y_loc1 = y - (via_params_map["y_top_enclosure"] + via_params_map["y_cut_size"]/2);
-       y_loc2 = y + (via_params_map["y_top_enclosure"] + via_params_map["y_cut_size"]/2);
-       }
-       x_loc1 = x - via_params_map["x_cut_size"]/2;
-       x_loc2 = x + via_params_map["x_cut_size"]/2;
-     }
-     m_Gmat->GenerateStripeConductance(via_layer->getRoutingLevel(), layer_dir, x_loc1, x_loc2, y_loc1, y_loc2, rho);
    }
+   int x_loc1,x_loc2,y_loc1,y_loc2;
+   if (layer_dir == dbTechLayerDir::Value::HORIZONTAL) {
+     y_loc1 = y - via_params_map["y_cut_size"]/2;
+     y_loc2 = y + via_params_map["y_cut_size"]/2;
+     if(via_layer_num ==0) {
+     x_loc1 = x - (via_params_map["x_bottom_enclosure"] + via_params_map["x_cut_size"]/2);
+     x_loc2 = x + (via_params_map["x_bottom_enclosure"] + via_params_map["x_cut_size"]/2);
+     }
+     else {
+     x_loc1 = x - (via_params_map["x_top_enclosure"] + via_params_map["x_cut_size"]/2);
+     x_loc2 = x + (via_params_map["x_top_enclosure"] + via_params_map["x_cut_size"]/2);
+     }
+   } else {
+     if(via_layer_num ==0) {
+     y_loc1 = y - (via_params_map["y_bottom_enclosure"] + via_params_map["y_cut_size"]/2);
+     y_loc2 = y + (via_params_map["y_bottom_enclosure"] + via_params_map["y_cut_size"]/2);
+     }
+     else {
+     y_loc1 = y - (via_params_map["y_top_enclosure"] + via_params_map["y_cut_size"]/2);
+     y_loc2 = y + (via_params_map["y_top_enclosure"] + via_params_map["y_cut_size"]/2);
+     }
+     x_loc1 = x - via_params_map["x_cut_size"]/2;
+     x_loc2 = x + via_params_map["x_cut_size"]/2;
+   }
+   m_Gmat->GenerateStripeConductance(via_layer->getRoutingLevel(), layer_dir, x_loc1, x_loc2, y_loc1, y_loc2, rho);
    return true;
 }
 

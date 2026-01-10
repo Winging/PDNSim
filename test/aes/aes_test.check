@@ -1,44 +1,150 @@
+Notice 0: Reading LEF file:  ./PDNSim/test/nangate45/Nangate45.lef
+Notice 0:     Created 22 technology layers
+Notice 0:     Created 27 technology vias
+Notice 0:     Created 134 library cells
+Notice 0: 
  ######################################
- # PDNSim: OpenROAD IR analysis tool #
+ # PDNSim: OpenROAD PDN analysis tool #
  #       University of Minnesota      #
  # Author:                            #
  #    Vidya Chhabria (UMN)            #
  #    Sachin Sapatnekar (UMN)         #
  ######################################
 
-
-Options: 
-Input LEF file:     ../test/nangate45/Nangate45.lef
-Input DEF file:     ../test/aes/aes.def
-Input Liberty file: ../test/nangate45/NangateOpenCellLibrary_typical.lib
-Input Verilog file: ../test/aes/aes.v
-Input SDC file:     ../test/aes/aes.sdc
-Verilog top module: aes_cipher_top
-Voltage source file: ../test/aes/Vsrc.loc
-Interactive mode:   0
-
+ > Running PDNSim in interactive mode.
 INFO: Reading Verilog file 
-INFO: Reading Verilog file ../test/aes/aes.v
+INFO: Reading Verilog file ./PDNSim/test/aes/aes.v
 INFO: Top module set aes_cipher_top
-INFO: Reading SDC file ../test/aes/aes.sdc
-INFO: Reading Voltage source file ../test/aes/Vsrc.loc
-../test/aes/Vsrc.loc
-Voltage file../test/aes/Vsrc.loc
-
-
-INFO: Location of VDD and VSS sources 
-Location: 506400 506400 7 Voltage 1.1
-INFO: G matrix created 
-INFO: Number of nodes: 100010
+INFO: Reading SDC file ./PDNSim/test/aes/aes.sdc
+INFO: Reading Voltage source file ./PDNSim/test/aes/Vsrc.loc
+INFO: Reading default resistance values ./PDNSim/test/nangate45/default_resistance.cfg
+INFO: Reading location of VDD and VSS sources
+INFO: ReadResData() called - no resistor data to read
+INFO: Extracting power stripes on net VDD
+Creating Nodes:       Layer 1: 215 wires
+  Layer 4: 11 wires
+  Layer 7: 15 wires
+  Layer 2: 2365 vias
+  Layer 3: 2365 vias
+  Layer 4: 2365 vias
+  Layer 5: 165 vias
+  Layer 6: 165 vias
+  Layer 7: 165 vias
+  1%WARNING: Via via6_960x2800 does not have parameters defined - using defaults
+  2%WARNING: Via via6_960x2800 does not have parameters defined - using defaults
+  3%WARNING: Via via6_960x2800 does not have parameters defined - using defaults
+  4%WARNING: Via via5_960x2800 does not have parameters defined - using defaults
+  5%WARNING: Via via5_960x2800 does not have parameters defined - using defaults
+  6%WARNING: Via via5_960x2800 does not have parameters defined - using defaults
+  7%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+  8%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+  9%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 10%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 11%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 12%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 13%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 14%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 15%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 16%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 17%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 18%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 19%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 20%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 21%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 22%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 23%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 24%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 25%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 26%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 27%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 28%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 29%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 30%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 31%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 32%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 33%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 34%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 35%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 36%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 37%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 38%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 39%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 40%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 41%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 42%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 43%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 44%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 45%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 46%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 47%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 48%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 49%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 50%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 51%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 52%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 53%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 54%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 55%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 56%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 57%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 58%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 59%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 60%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 61%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 62%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 63%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 64%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 65%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 66%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 67%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 68%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 69%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 70%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 71%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 72%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 73%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 74%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 75%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 76%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 77%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 78%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 79%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 80%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 81%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 82%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 83%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 84%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 85%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 86%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 87%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 88%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 89%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 90%WARNING: Via via3_960x340 does not have parameters defined - using defaults
+ 91%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 92%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 93%WARNING: Via via2_960x340 does not have parameters defined - using defaults
+ 94%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 95%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 96%WARNING: Via via1_960x340 does not have parameters defined - using defaults
+ 97% 98% 99%100%
+  Layer 1: 55255 nodes
+  Layer 2: 2365 nodes
+  Layer 3: 2365 nodes
+  Layer 4: 2519 nodes
+  Layer 5: 165 nodes
+  Layer 6: 165 nodes
+  Layer 7: 3855 nodes
+INFO: Number of nodes on net VDD =66689
+Creating Connections:       1%  2%  3%  4%  5%  6%  7%  8%  9% 10% 11% 12% 13% 14% 15% 16% 17% 18% 19% 20% 21% 22% 23% 24% 25% 26% 27% 28% 29% 30% 31% 32% 33% 34% 35% 36% 37% 38% 39% 40% 41% 42% 43% 44% 45% 46% 47% 48% 49% 50% 51% 52% 53% 54% 55% 56% 57% 58% 59% 60% 61% 62% 63% 64% 65% 66% 67% 68% 69% 70% 71% 72% 73% 74% 75% 76% 77% 78% 79% 80% 81% 82% 83% 84% 85% 86% 87% 88% 89% 90% 91% 92% 93% 94% 95% 96% 97% 98% 99%100%
 
 
 INFO: Executing STA for Power
 INFO: Execute STA
 INFO: Files for STA
-Verilog      : ../test/aes/aes.v
+Verilog      : ./PDNSim/test/aes/aes.v
 topCellName  : aes_cipher_top
-Liberty      : ../test/nangate45/NangateOpenCellLibrary_typical.lib
-SDCName      : ../test/aes/aes.sdc
+Liberty      : ./PDNSim/test/nangate45/NangateOpenCellLibrary_typical.lib
+SDCName      : ./PDNSim/test/aes/aes.sdc
 
 OpenSTA 2.0.17 77f22e482e Copyright (c) 2019, Parallax Software, Inc.
 License GPLv3: GNU GPL version 3 <http://gnu.org/licenses/gpl.html>
@@ -47,16 +153,13 @@ This is free software, and you are free to change and redistribute it
 under certain conditions; type `show_copying' for details. 
 This program comes with ABSOLUTELY NO WARRANTY; for details type `show_warranty'.
 INFO: Design in linked
-INFO: Created J vector
-
-
-INFO: Solving GV=J
-INFO: SuperLU begin solving
-INFO: SuperLU finished solving
+INFO: Completed parsing current values
+INFO: Starting PDN IR analysis
+INFO: Completed PDN IR analysis
 
 
 ######################################
-Worstcase Voltage: 1.07438
-Average  IR drop : 0.0247735
-Worstcase IR drop: 0.0256175
+Worstcase Voltage: 1.0964
+Average IR drop  : 0.0028359
+Worstcase IR drop: 0.0035985
 ######################################

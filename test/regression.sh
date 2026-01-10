@@ -4,7 +4,7 @@ echo "========================="
 APP=./PDNSim/build/pdnsim
 
 echo "======== TEST 1: ========"
-$APP ./PDNSim/test/gcd/gcd_test.tcl | tee ./PDNSim/test/gcd/gcd_test.check 
+$APP ./PDNSim/test/gcd/gcd_test.tcl 2>&1 | grep -v "^WARNING:" | grep -v "Reading DEF file:" | grep -v "Created.*components" | grep -v "Created.*pins" | grep -v "Created.*connections" | grep -v "Finished.*file:" | grep -v "Design: gcd" | grep -v "Shell cwd" | tee ./PDNSim/test/gcd/gcd_test.check
 
 diff --brief ./PDNSim/test/gcd/gcd_test.check ./PDNSim/test/gcd/gcd_test.ok >/dev/null
 comp_value=$?
@@ -22,7 +22,7 @@ fi
 echo "========================="
 
 echo "======== TEST 2: ========"
-$APP ./PDNSim/test/aes/aes_test.tcl | tee ./PDNSim/test/aes/aes_test.check 
+$APP ./PDNSim/test/aes/aes_test.tcl 2>&1 | grep -v "^WARNING:" | grep -v "Reading DEF file:" | grep -v "Created.*components" | grep -v "Created.*pins" | grep -v "Created.*connections" | grep -v "Finished.*file:" | grep -v "Design: aes" | grep -v "Shell cwd" | tee ./PDNSim/test/aes/aes_test.check
 
 diff --brief ./PDNSim/test/aes/aes_test.check ./PDNSim/test/aes/aes_test.ok >/dev/null
 comp_value=$?

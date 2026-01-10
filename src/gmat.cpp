@@ -80,6 +80,13 @@ Node* GMat::GetNode(int t_x, int t_y, int t_l, bool t_nearest /*=false*/)
   } else {
     NodeMap::iterator        x_itr = layer_map.lower_bound(t_x);
     vector<pair<int, Node*>> node_dist_vector;
+
+    // Handle empty map case
+    if (layer_map.empty()) {
+      cout << "ERROR: No nodes found on layer " << t_l << endl;
+      return nullptr;
+    }
+
     if (layer_map.size() == 1 || x_itr == layer_map.end()
         || x_itr == layer_map.begin()) {
       if (layer_map.size() == 1) {
@@ -405,6 +412,8 @@ void GMat::AddC4Bump(int t_loc, int t_C4Num)
 {
   UpdateConductance(t_loc, t_C4Num + m_n_nodes, 1);
   UpdateConductance(t_C4Num + m_n_nodes, t_loc, 1);
+  // Note: No diagonal entry for C4 nodes - this is correct MNA formulation
+  // SuperLU handles this structure properly, even though Eigen struggles with it
 }
 
 
