@@ -22,10 +22,6 @@ __global__ void vector_dot_kernel(
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < n) {
     int lane = threadIdx.x % 32;
-    if (lane == 0) {
-      partial_dot[blockIdx.x] = 0.0;
-    }
-    __syncthreads();
 
     double val = a[idx] * b[idx];
 
@@ -49,10 +45,6 @@ __global__ void vector_norm_kernel(
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < n) {
     int lane = threadIdx.x % 32;
-    if (lane == 0) {
-      partial_norm[blockIdx.x] = 0.0;
-    }
-    __syncthreads();
 
     double val = x[idx] * x[idx];
 
@@ -135,6 +127,11 @@ public:
   double* d_r;             // Residual
   double* d_p;             // Search direction
   double* d_Ap;            // A * p (matrix-vector product)
+  double* d_temp;          // Temporary vector for SpMV output
+
+  // cuSPARSE buffer
+  void* d_spmv_buffer;     // Workspace for cuSPARSE SpMV
+  size_t m_spmv_buffer_size;
 
   // Solver state
   IterativeSolverType m_solver_type;
@@ -163,6 +160,9 @@ public:
       d_r(nullptr),
       d_p(nullptr),
       d_Ap(nullptr),
+      d_temp(nullptr),
+      d_spmv_buffer(nullptr),
+      m_spmv_buffer_size(0),
       m_solver_type(IterativeSolverType::CONJUGATE_GRADIENT),
       m_use_preconditioner(true),
       m_mixed_precision(true),
@@ -344,6 +344,44 @@ bool GPUSparseSolverImpl::Initialize(const CSRMatrix& G, int n) {
     return false;
   }
 
+  // Allocate cuSPARSE SpMV buffer
+  // First query the buffer size
+  cusparseDnVecDescr_t temp_desc;
+  status = cusparseCreateDnVec(&temp_desc, n, d_temp, CUDA_R_64F);
+  if (status != CUSPARSE_STATUS_SUCCESS) {
+    std::cerr << "ERROR: Failed to create temp vector descriptor" << std::endl;
+    return false;
+  }
+
+  const double alpha = 1.0;
+  const double beta = 0.0;
+
+  status = cusparseSpMV_bufferSize(
+      m_cusparse_handle,
+      CUSPARSE_OPERATION_NON_TRANSPOSE,
+      &alpha,
+      m_matrix_desc,
+      m_x_desc,
+      &beta,
+      temp_desc,
+      CUDA_R_64F,
+      CUSPARSE_SPMV_ALG_DEFAULT,
+      &m_spmv_buffer_size
+  );
+
+  cusparseDestroyDnVec(temp_desc);
+
+  if (status != CUSPARSE_STATUS_SUCCESS) {
+    std::cerr << "ERROR: Failed to query SpMV buffer size" << std::endl;
+    return false;
+  }
+
+  // Allocate the buffer
+  if (m_spmv_buffer_size > 0) {
+    CUDA_CHECK(cudaMalloc(&d_spmv_buffer, m_spmv_buffer_size));
+    std::cout << "  Allocated SpMV buffer: " << m_spmv_buffer_size << " bytes" << std::endl;
+  }
+
   // Setup preconditioner if enabled
   if (m_use_preconditioner) {
     if (!SetupJacobiPreconditioner(G, n)) {
@@ -380,6 +418,13 @@ void GPUSparseSolverImpl::Cleanup() {
   CudaUtils::FreeDevice(d_r);
   CudaUtils::FreeDevice(d_p);
   CudaUtils::FreeDevice(d_Ap);
+  CudaUtils::FreeDevice(d_temp);
+
+  // Free cuSPARSE buffer
+  if (d_spmv_buffer != nullptr) {
+    CUDA_CHECK(cudaFree(d_spmv_buffer));
+    d_spmv_buffer = nullptr;
+  }
 
   // Destroy cuSPARSE handle
   if (m_cusparse_handle != nullptr) {
@@ -400,6 +445,7 @@ bool GPUSparseSolverImpl::AllocateDeviceMemory(int n, int nnz) {
   d_r = static_cast<double*>(CudaUtils::AllocateDevice(n * sizeof(double)));
   d_p = static_cast<double*>(CudaUtils::AllocateDevice(n * sizeof(double)));
   d_Ap = static_cast<double*>(CudaUtils::AllocateDevice(n * sizeof(double)));
+  d_temp = static_cast<double*>(CudaUtils::AllocateDevice(n * sizeof(double)));
 
   // Preconditioner
   if (m_use_preconditioner) {
@@ -418,8 +464,21 @@ void GPUSparseSolverImpl::UploadMatrix(const CSRMatrix& G, int n) {
 
 void GPUSparseSolverImpl::UploadVectors(const std::vector<double>& J,
                                         std::vector<double>& V, int n) {
+  std::cout << "  UploadVectors: J.size()=" << J.size() << ", n=" << n << std::endl;
+  std::cout << "  UploadVectors: d_b=" << d_b << ", d_x=" << d_x << std::endl;
+
   // Upload RHS vector J
   CudaUtils::CopyToDevice(d_b, J.data(), n * sizeof(double));
+
+  // Verify upload by copying back
+  std::vector<double> verify(n);
+  CudaUtils::CopyToHost(verify.data(), d_b, n * sizeof(double));
+  double verify_norm = 0.0;
+  for (int i = 0; i < n; ++i) {
+    verify_norm += verify[i] * verify[i];
+  }
+  verify_norm = std::sqrt(verify_norm);
+  std::cout << "  After upload+download: ||verify|| = " << verify_norm << " (should be ~1.56)" << std::endl;
 
   // Upload initial guess V (if provided, otherwise zeros)
   if (!V.empty()) {
@@ -444,23 +503,48 @@ bool GPUSparseSolverImpl::MatVecMul(const double* d_x, double* d_y, int n) {
   const double alpha = 1.0;
   const double beta = 0.0;
 
-  cusparseStatus_t status = cusparseSpMV(
+  // Create temporary descriptors for input/output vectors
+  cusparseDnVecDescr_t x_desc, y_desc;
+  cusparseStatus_t status;
+
+  // Remove const for input (cuSPARSE doesn't modify it, but API needs non-const)
+  status = cusparseCreateDnVec(&x_desc, n, const_cast<double*>(d_x), CUDA_R_64F);
+  if (status != CUSPARSE_STATUS_SUCCESS) {
+    std::cerr << "ERROR: Failed to create x descriptor in MatVecMul" << std::endl;
+    return false;
+  }
+
+  status = cusparseCreateDnVec(&y_desc, n, d_y, CUDA_R_64F);
+  if (status != CUSPARSE_STATUS_SUCCESS) {
+    std::cerr << "ERROR: Failed to create y descriptor in MatVecMul" << std::endl;
+    cusparseDestroyDnVec(x_desc);
+    return false;
+  }
+
+  // Perform SpMV: y = alpha * G * x + beta * y
+  status = cusparseSpMV(
       m_cusparse_handle,
       CUSPARSE_OPERATION_NON_TRANSPOSE,
       &alpha,
       m_matrix_desc,
-      m_x_desc,
+      x_desc,
       &beta,
-      m_b_desc,
+      y_desc,
       CUDA_R_64F,
       CUSPARSE_SPMV_ALG_DEFAULT,
-      nullptr  // buffer
+      d_spmv_buffer
   );
 
-  // Swap descriptors since y is stored in m_b_desc
-  std::swap(d_y, d_b);
+  // Cleanup
+  cusparseDestroyDnVec(x_desc);
+  cusparseDestroyDnVec(y_desc);
 
-  return (status == CUSPARSE_STATUS_SUCCESS);
+  if (status != CUSPARSE_STATUS_SUCCESS) {
+    std::cerr << "ERROR: cuSPARSE SpMV failed" << std::endl;
+    return false;
+  }
+
+  return true;
 }
 
 double GPUSparseSolverImpl::VectorNorm(const double* d_vec, int n) {
@@ -468,19 +552,43 @@ double GPUSparseSolverImpl::VectorNorm(const double* d_vec, int n) {
   const int threads_per_block = 256;
   const int blocks = (n + threads_per_block - 1) / threads_per_block;
 
-  double* d_partial_norm;
-  d_partial_norm = static_cast<double*>(CudaUtils::AllocateDevice(blocks * sizeof(double)));
+  // Debug: Print pointer
+  std::cout << "  VectorNorm: d_vec pointer = " << d_vec << std::endl;
 
+  // Debug: Read first few values of input vector
+  std::vector<double> input_sample(5);
+  CUDA_CHECK(cudaMemcpy(input_sample.data(), d_vec, 5 * sizeof(double), cudaMemcpyDeviceToHost));
+  std::cout << "  VectorNorm: d_vec first 5 values = [" << input_sample[0] << " " << input_sample[1] << " " << input_sample[2] << " " << input_sample[3] << " " << input_sample[4] << "]" << std::endl;
+
+  // Use pinned host memory for partial results
+  double* h_partial_norm;
+  CUDA_CHECK(cudaHostAlloc(&h_partial_norm, blocks * sizeof(double), cudaHostAllocDefault));
+
+  // Initialize to zero on host
+  std::fill(h_partial_norm, h_partial_norm + blocks, 0.0);
+
+  // Allocate device memory
+  double* d_partial_norm;
+  CUDA_CHECK(cudaMalloc(&d_partial_norm, blocks * sizeof(double)));
+
+  // Copy zeros to device
+  CUDA_CHECK(cudaMemcpy(d_partial_norm, h_partial_norm, blocks * sizeof(double), cudaMemcpyHostToDevice));
+
+  // Launch kernel
   vector_norm_kernel<<<blocks, threads_per_block>>>(d_vec, d_partial_norm, n);
   CUDA_CHECK_LAST_ERROR();
 
-  // Copy partial results and sum on host
-  std::vector<double> partial_norms(blocks);
-  CudaUtils::CopyToHost(partial_norms.data(), d_partial_norm, blocks * sizeof(double));
+  // Synchronize
+  CUDA_CHECK(cudaDeviceSynchronize());
 
-  double norm = std::sqrt(std::accumulate(partial_norms.begin(), partial_norms.end(), 0.0));
+  // Copy back to host
+  CUDA_CHECK(cudaMemcpy(h_partial_norm, d_partial_norm, blocks * sizeof(double), cudaMemcpyDeviceToHost));
 
-  CudaUtils::FreeDevice(d_partial_norm);
+  double norm = std::sqrt(std::accumulate(h_partial_norm, h_partial_norm + blocks, 0.0));
+
+  // Cleanup
+  cudaFree(d_partial_norm);
+  cudaFreeHost(h_partial_norm);
 
   return norm;
 }
@@ -490,19 +598,35 @@ double GPUSparseSolverImpl::VectorDot(const double* d_a, const double* d_b, int 
   const int threads_per_block = 256;
   const int blocks = (n + threads_per_block - 1) / threads_per_block;
 
-  double* d_partial_dot;
-  d_partial_dot = static_cast<double*>(CudaUtils::AllocateDevice(blocks * sizeof(double)));
+  // Use pinned host memory for partial results
+  double* h_partial_dot;
+  CUDA_CHECK(cudaHostAlloc(&h_partial_dot, blocks * sizeof(double), cudaHostAllocDefault));
 
+  // Initialize to zero on host
+  std::fill(h_partial_dot, h_partial_dot + blocks, 0.0);
+
+  // Allocate device memory
+  double* d_partial_dot;
+  CUDA_CHECK(cudaMalloc(&d_partial_dot, blocks * sizeof(double)));
+
+  // Copy zeros to device
+  CUDA_CHECK(cudaMemcpy(d_partial_dot, h_partial_dot, blocks * sizeof(double), cudaMemcpyHostToDevice));
+
+  // Launch kernel
   vector_dot_kernel<<<blocks, threads_per_block>>>(d_a, d_b, d_partial_dot, n);
   CUDA_CHECK_LAST_ERROR();
 
-  // Copy partial results and sum on host
-  std::vector<double> partial_dots(blocks);
-  CudaUtils::CopyToHost(partial_dots.data(), d_partial_dot, blocks * sizeof(double));
+  // Synchronize
+  CUDA_CHECK(cudaDeviceSynchronize());
 
-  double dot = std::accumulate(partial_dots.begin(), partial_dots.end(), 0.0);
+  // Copy back to host
+  CUDA_CHECK(cudaMemcpy(h_partial_dot, d_partial_dot, blocks * sizeof(double), cudaMemcpyDeviceToHost));
 
-  CudaUtils::FreeDevice(d_partial_dot);
+  double dot = std::accumulate(h_partial_dot, h_partial_dot + blocks, 0.0);
+
+  // Cleanup
+  cudaFree(d_partial_dot);
+  cudaFreeHost(h_partial_dot);
 
   return dot;
 }
@@ -588,16 +712,34 @@ bool GPUSparseSolverImpl::ApplyJacobiPreconditioner(const double* d_r, double* d
 bool GPUSparseSolverImpl::SolveCG(int n) {
   CudaTimer timer;
 
+  // Debug: Check d_b pointer
+  std::cout << "  SolveCG: d_b pointer = " << d_b << std::endl;
+
+  // Debug: Check that RHS (d_b) was uploaded correctly
+  double b_norm = VectorNorm(d_b, n);
+  std::cout << "  DEBUG: ||b|| = " << b_norm << " (should be ~1.1)" << std::endl;
+
   // Initial: x = initial guess (already uploaded)
-  // r = b - A*x
-  MatVecMul(d_x, d_r, n);           // d_r = A*x
+  // With x=0, r should equal b after r = b - A*0 = b
+
+  // r = A*x
+  if (!MatVecMul(d_x, d_r, n)) {
+    std::cerr << "  ERROR: First MatVecMul failed!" << std::endl;
+    return false;
+  }
+
+  // Check: with x=0, d_r should be 0
+  double Ax_norm = VectorNorm(d_r, n);
+  std::cout << "  DEBUG: After first MatVecMul with x=0: ||Ax|| = " << Ax_norm << " (should be 0)" << std::endl;
+
   VectorScale(-1.0, d_r, n);         // d_r = -d_r
   VectorAXPY(1.0, d_b, d_r, n);      // d_r = b + d_r = b - A*x
 
+  // Check: d_r should equal d_b now
   double r_norm = VectorNorm(d_r, n);
   m_initial_residual = r_norm;
 
-  std::cout << "  Initial residual: " << r_norm << std::endl;
+  std::cout << "  Initial residual: " << r_norm << " (should equal ||b|| = " << b_norm << ")" << std::endl;
 
   // Preconditioning: z = M^-1 * r
   if (m_use_preconditioner) {

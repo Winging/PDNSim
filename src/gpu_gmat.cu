@@ -242,18 +242,25 @@ void GPUGMat::SetConductanceParallel(const std::vector<ConductanceUpdate>& updat
   CUDA_CHECK(cudaMemcpy(d_updates, updates.data(), updates_size,
                         cudaMemcpyHostToDevice));
 
+  // Setup COO matrix dimensions for device allocation
+  // Updates already contain all matrix entries (extracted from CSC format)
+  m_host_coo.num_rows = m_node_count + m_num_c4;
+  m_host_coo.num_cols = m_node_count + m_num_c4;
+  m_host_coo.nnz = updates.size();
+  m_host_coo.row_indices.resize(m_host_coo.nnz);
+  m_host_coo.col_indices.resize(m_host_coo.nnz);
+  m_host_coo.values.resize(m_host_coo.nnz);
+
   // Allocate device memory for COO matrix
-  m_host_coo.Reserve(updates.size() * 4);  // Each update may create up to 4 entries
   m_host_coo.AllocateDevice();
 
-  // Launch kernel
+  // Launch kernel to copy updates to COO format
   int threads_per_block = 256;
   int blocks = (updates.size() + threads_per_block - 1) / threads_per_block;
 
   CudaTimer timer;
-  symmetric_conductance_update_kernel<<<blocks, threads_per_block>>>(
-      nullptr,  // node_pairs
-      nullptr,  // conductances
+  accumulate_conductance_coo_kernel<<<blocks, threads_per_block>>>(
+      d_updates,
       updates.size(),
       m_host_coo.d_row_indices,
       m_host_coo.d_col_indices,

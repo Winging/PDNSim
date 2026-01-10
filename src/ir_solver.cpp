@@ -139,7 +139,7 @@ void IRSolver::SolveIR()
 
   // Result vector (voltages)
   vector<double> V;
-  V.resize(n);
+  V.resize(n, 0.0);  // Initialize to zero for GPU solver
 
   bool gpu_solve_success = false;
 
@@ -154,19 +154,85 @@ void IRSolver::SolveIR()
       }
 
       // Convert CSC to CSR format for GPU
+      // Note: CPU uses CSC format (column-major), GPU needs CSR (row-major)
       pdnsim::CSRMatrix G_gpu;
       G_gpu.nnz = Gmat->nnz;
       G_gpu.num_rows = Gmat->num_rows;
       G_gpu.num_cols = Gmat->num_cols;
 
-      // Copy CSC data
-      G_gpu.col_indices = Gmat->row_idx;  // Row indices become column indices
-      G_gpu.row_ptr = Gmat->col_ptr;      // Column pointers become row pointers
-      G_gpu.values = Gmat->values;
+      // Allocate CSR arrays
+      G_gpu.row_ptr.resize(G_gpu.num_rows + 1, 0);
+      G_gpu.col_indices.resize(G_gpu.nnz);
+      G_gpu.values.resize(G_gpu.nnz);
+
+      // Convert CSC to CSR
+      // Count non-zeros per row
+      for (int k = 0; k < Gmat->nnz; ++k) {
+        int row = Gmat->row_idx[k];
+        G_gpu.row_ptr[row + 1]++;
+      }
+
+      // Convert to row pointers
+      for (int i = 0; i < G_gpu.num_rows; ++i) {
+        G_gpu.row_ptr[i + 1] += G_gpu.row_ptr[i];
+      }
+
+      // Fill in column indices and values
+      std::vector<int> row_position = G_gpu.row_ptr;
+      for (int col = 0; col < G_gpu.num_cols; ++col) {
+        int col_start = Gmat->col_ptr[col];
+        int col_end = Gmat->col_ptr[col + 1];
+
+        for (int k = col_start; k < col_end; ++k) {
+          int row = Gmat->row_idx[k];
+          double val = Gmat->values[k];
+
+          int pos = row_position[row];
+          G_gpu.col_indices[pos] = col;
+          G_gpu.values[pos] = val;
+          row_position[row]++;
+        }
+      }
 
       // Get tolerance from config
       float tolerance = pdnsim::GpuConfig::GetInstance().tolerance();
       int max_iterations = pdnsim::GpuConfig::GetInstance().max_iterations();
+
+      // Debug: Check J vector size
+      std::cout << "  J vector size: " << J.size() << " (expected " << n << ")" << std::endl;
+      if (J.size() != static_cast<size_t>(n)) {
+        std::cerr << "ERROR: J vector size mismatch!" << std::endl;
+        std::cerr << "  Matrix dimension: " << n << std::endl;
+        std::cerr << "  J vector size: " << J.size() << std::endl;
+        gpu_solve_success = false;
+        throw std::runtime_error("J vector size mismatch");
+      }
+
+      // Debug: Check J vector values
+      std::cout << "  J vector range: [" << *std::min_element(J.begin(), J.end())
+                << ", " << *std::max_element(J.begin(), J.end()) << "]" << std::endl;
+
+      // Debug: Check matrix values
+      std::cout << "  Matrix values range: [" << *std::min_element(G_gpu.values.begin(), G_gpu.values.end())
+                << ", " << *std::max_element(G_gpu.values.begin(), G_gpu.values.end()) << "]" << std::endl;
+      std::cout << "  First 10 row_ptr: ";
+      for (int i = 0; i < 10 && i < G_gpu.num_rows; ++i) {
+        std::cout << G_gpu.row_ptr[i] << " ";
+      }
+      std::cout << std::endl;
+
+      // Debug: Check J vector on host before GPU upload
+      double j_norm_host = 0.0;
+      for (size_t i = 0; i < J.size(); ++i) {
+        j_norm_host += J[i] * J[i];
+      }
+      j_norm_host = std::sqrt(j_norm_host);
+      std::cout << "  J vector norm on HOST: " << j_norm_host << std::endl;
+      std::cout << "  Last 5 J values: ";
+      for (int i = std::max(0, n - 5); i < n; ++i) {
+        std::cout << J[i] << " ";
+      }
+      std::cout << std::endl;
 
       // Solve using GPU
       gpu_solve_success = m_gpu_solver->Solve(G_gpu, J, V, n, tolerance, max_iterations);
