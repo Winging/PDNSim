@@ -84,6 +84,8 @@ class GMat
   void       SetConductance(Node* t_node1, Node* t_node2, double t_cond);
   //! Function to initialize the sparse dok matrix
   void       InitializeGmatDok(int t_numC4);
+  //! Function to initialize G matrix for pure Nodal Analysis (no voltage source rows)
+  void       InitializeGmatNodalAnalysis(const std::vector<std::pair<NodeIdx, double>>& c4_nodes);
   //! Function that returns the number of nodes in the G matrix
   NodeIdx    GetNumNodes();
   //! Function to return a pointer to the G matrix 
@@ -110,6 +112,10 @@ class GMat
   void       AddNortonConductance(int t_loc, double t_conductance);
   //! Function which generates the compressed sparse column matrix
   void       GenerateCSCMatrix();
+  //! Function to generate adjusted RHS current vector for pure Nodal Analysis
+  std::vector<double> GenerateRHSNodalAnalysis(const std::vector<double>& original_J) const;
+  //! Function to reconstruct full solution from reduced solution
+  std::vector<double> ReconstructFullSolution(const std::vector<double>& reduced_solution) const;
   //! Function to return a vector which contains a  pointer to all the nodes
   std::vector<Node*> GetAllNodes();
 
@@ -126,6 +132,16 @@ class GMat
   std::vector<Node*>   m_G_mat_nodes;
   //! Vector of maps to all nodes
   std::vector<NodeMap> m_layer_maps;
+  //! C4 voltage nodes (node_idx, voltage_value) - for pure Nodal Analysis
+  std::vector<std::pair<NodeIdx, double>> m_c4_nodes;
+  //! Mapping from original node indices to reduced matrix indices (for pure NA)
+  std::vector<int>     m_node_remap;
+  //! Mapping from reduced node indices back to original indices
+  std::vector<int>     m_inv_node_remap;
+  //! Original DOK matrix before Schur complement (for reconstruction)
+  DokMatrix            m_original_G_mat_dok;
+  //! Number of C4 nodes (for Schur complement)
+  int                  m_num_c4_nodes{0};
   //! Function to get the conductance value at a row and column of the matrix
   double GetConductance(NodeIdx t_row, NodeIdx t_col);
   //! Function to add a conductance value at the specified location of the matrix

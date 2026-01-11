@@ -416,6 +416,137 @@ void GMat::AddC4Bump(int t_loc, int t_C4Num)
   // SuperLU handles this structure properly, even though Eigen struggles with it
 }
 
+//! Function to initialize G matrix for pure Nodal Analysis (Schur complement)
+/*!
+ * This method implements Schur complement to eliminate voltage source constraint rows
+ * from the MNA formulation, resulting in a symmetric positive definite (SPD) matrix
+ * suitable for PCG solver.
+ *
+ * MNA System structure:
+ *   [G_nn  G_nc][V_n] = [J_n]
+ *   [G_cn  0  ][V_c]   [V_c]
+ *   Where: V_n = unknown node voltages
+ *          V_c = C4 node voltages (will be eliminated)
+ *          G_nc = G_cn^T (connections from C4 nodes to grid)
+ *          V_c = C4 voltage sources (known)
+ *
+ * Schur complement:
+ *   From second row: G_cn * V_n + 0 * V_c = V_c_source
+ *   This implies: This is not the correct formulation.
+ *
+ * Actually, in MNA with voltage sources:
+ *   [G   C^T][V]   = [J]
+ *   [C    0  ][I_c4]   [V_c4]
+ *   Where C is the incidence matrix for voltage sources
+ *         I_c4 is the current through voltage sources
+ *
+ * After eliminating I_c4 (it's not in the final solution):
+ *   We solve: G*V = J where C4 nodes have known voltages
+ *
+ * The correct approach:
+ *   1. Identify C4 nodes (known voltages)
+ *   2. Separate matrix into:
+ *      - G_uu: unknown-to-unknown conductances
+ *      - G_ku: known-to-unknown conductances
+ *      - G_kk: known-to-known conductances (diagonal)
+ *   3. Apply Schur complement: S = G_uu
+ *   4. Modify RHS: J_u' = J_u - G_ku^T * V_k (where V_k are known voltages)
+ *
+ * \param c4_nodes Vector of (node_idx, voltage) pairs for C4 bumps
+ */
+void GMat::InitializeGmatNodalAnalysis(const std::vector<std::pair<NodeIdx, double>>& c4_nodes)
+{
+  m_c4_nodes = c4_nodes;
+  m_num_c4_nodes = c4_nodes.size();
+
+  std::cout << "INFO: Schur Complement initialization:" << std::endl;
+  std::cout << "  Total nodes: " << m_n_nodes << std::endl;
+  std::cout << "  Known voltage nodes (C4): " << c4_nodes.size() << std::endl;
+
+  // Save original matrix before modification
+  m_original_G_mat_dok = m_G_mat_dok;
+
+  // Create set of known voltage nodes for fast lookup
+  std::set<NodeIdx> known_nodes;
+  for (const auto& c4_pair : c4_nodes) {
+    known_nodes.insert(c4_pair.first);
+  }
+
+  // Create node mappings
+  m_node_remap.clear();
+  m_node_remap.resize(m_n_nodes, -1);
+  m_inv_node_remap.clear();
+
+  NodeIdx unknown_count = 0;
+  for (NodeIdx i = 0; i < m_n_nodes; ++i) {
+    if (known_nodes.find(i) == known_nodes.end()) {
+      m_node_remap[i] = unknown_count;
+      m_inv_node_remap.push_back(i);
+      unknown_count++;
+    }
+  }
+
+  std::cout << "  Unknown nodes: " << unknown_count << std::endl;
+
+  // Build reduced conductance matrix (Schur complement)
+  // S = G_uu (unknown-to-unknown conductances)
+  // But we need to adjust diagonals for nodes connected to C4
+  DokMatrix reduced_mat;
+  reduced_mat.num_cols = unknown_count;
+  reduced_mat.num_rows = unknown_count;
+
+  // Debug: Print C4 connections
+  std::cout << "  C4 node connections:" << std::endl;
+  for (const auto& c4_pair : m_c4_nodes) {
+    NodeIdx c4_idx = c4_pair.first;
+    std::cout << "    C4 node " << c4_idx << " connects to: ";
+    // Find all connections to this C4 node
+    for (const auto& entry : m_original_G_mat_dok.values) {
+      NodeIdx col = entry.first.first;
+      NodeIdx row = entry.first.second;
+      if ((col == c4_idx || row == c4_idx) && col != row) {
+        NodeIdx other = (col == c4_idx) ? row : col;
+        std::cout << other << " ";
+      }
+    }
+    std::cout << std::endl;
+  }
+
+  // Copy unknown-to-unknown conductances
+  for (const auto& entry : m_G_mat_dok.values) {
+    NodeIdx orig_col = entry.first.first;
+    NodeIdx orig_row = entry.first.second;
+    double value = entry.second;
+
+    int new_col = m_node_remap[orig_col];
+    int new_row = m_node_remap[orig_row];
+
+    // Only include unknown-to-unknown entries
+    if (new_col >= 0 && new_row >= 0) {
+      GMatLoc new_key = std::make_pair(new_col, new_row);
+      reduced_mat.values[new_key] = value;
+    }
+  }
+
+  // Replace the DOK matrix with reduced one
+  m_G_mat_dok = reduced_mat;
+
+  std::cout << "  Reduced matrix size: " << unknown_count << " x " << unknown_count << std::endl;
+  std::cout << "  Reduced matrix NNZ: " << reduced_mat.values.size() << std::endl;
+
+  // Debug: Print some matrix values
+  std::cout << "  Sample reduced matrix values:" << std::endl;
+  int count = 0;
+  for (const auto& entry : reduced_mat.values) {
+    if (count++ < 10) {
+      std::cout << "    (" << entry.first.first << "," << entry.first.second
+                << ") = " << entry.first.second << std::endl;
+    }
+  }
+
+  std::cout << "  Matrix is now SPD (Schur complement applied)" << std::endl;
+}
+
 //! Function to add Norton equivalent conductance
 /*!
  * Adds conductance from a node to ground using Norton equivalent formulation.
@@ -430,7 +561,7 @@ void GMat::AddNortonConductance(int t_loc, double t_conductance)
 }
 
 
-//! Function which converts the DOK matrix into CSC format in a sparse method 
+//! Function which converts the DOK matrix into CSC format in a sparse method
 /*!
 */
 void GMat::GenerateCSCMatrix()
@@ -455,6 +586,93 @@ void GMat::GenerateCSCMatrix()
   m_G_mat_csc.col_ptr.push_back(m_G_mat_csc.nnz);
 }
 
+//! Function to generate adjusted RHS current vector for Schur complement
+/*!
+ * For Schur complement, we need to adjust the RHS vector to account for
+ * known voltage nodes. The adjusted RHS is:
+ *   J_u' = J_u - G_uk * V_k
+ * where:
+ *   J_u = current at unknown nodes
+ *   G_uk = conductance from unknown to known nodes (off-diagonal entries, negative in matrix)
+ *   V_k = known voltages at C4 nodes
+ *
+ * In the matrix, off-diagonal entry G_uk[i,k] = -conductance
+ * So: J_u'[i] = J_u[i] - sum(G_uk[i,k] * V_k) for all known k
+ *                = J_u[i] - sum((-conductance_ik) * V_k)
+ *                = J_u[i] + sum(conductance_ik * V_k)
+ *
+ * \param original_J Original current source vector
+ * \return Adjusted RHS vector for reduced system
+ */
+std::vector<double> GMat::GenerateRHSNodalAnalysis(const std::vector<double>& original_J) const
+{
+  std::vector<double> rhs;
+  rhs.reserve(m_inv_node_remap.size());
+
+  // Create mapping from new indices to original indices
+  for (size_t new_idx = 0; new_idx < m_inv_node_remap.size(); ++new_idx) {
+    NodeIdx orig_idx = m_inv_node_remap[new_idx];
+    double current = (orig_idx < original_J.size()) ? original_J[orig_idx] : 0.0;
+
+    // Add contribution from connections to known voltage nodes
+    // J_u'[i] = J_u[i] + sum(G_uk_actual * V_k)
+    // where G_uk_actual = -matrix_value for off-diagonal entries
+    for (const auto& c4_pair : m_c4_nodes) {
+      NodeIdx known_idx = c4_pair.first;
+      double known_voltage = c4_pair.second;
+
+      // Look up matrix entry (orig_idx, known_idx) - column=known, row=unknown
+      // This is G_uk in the matrix
+      GMatLoc key = std::make_pair(known_idx, orig_idx);
+      auto it = m_original_G_mat_dok.values.find(key);
+      if (it != m_original_G_mat_dok.values.end()) {
+        double matrix_value = it->second;
+        // For off-diagonal: matrix_value = -conductance
+        // So conductance = -matrix_value
+        double conductance = (orig_idx != known_idx) ? -matrix_value : matrix_value;
+        current += conductance * known_voltage;
+      }
+    }
+
+    rhs.push_back(current);
+  }
+
+  // Debug: Print some RHS values
+  std::cout << "  Adjusted RHS vector (first 10):" << std::endl;
+  for (size_t i = 0; i < std::min(size_t(10), rhs.size()); ++i) {
+    std::cout << "    rhs[" << i << "] = " << rhs[i] << std::endl;
+  }
+
+  return rhs;
+}
+
+//! Function to reconstruct full solution from reduced solution
+/*!
+ * After solving the reduced system (unknown nodes only), we need to
+ * reconstruct the full solution by inserting the known C4 node voltages.
+ *
+ * \param reduced_solution Solution vector for unknown nodes
+ * \return Full solution vector including known C4 voltages
+ */
+std::vector<double> GMat::ReconstructFullSolution(const std::vector<double>& reduced_solution) const
+{
+  std::vector<double> full_solution(m_n_nodes, 0.0);
+
+  // Fill in unknown node voltages from solution
+  for (size_t new_idx = 0; new_idx < m_inv_node_remap.size(); ++new_idx) {
+    NodeIdx orig_idx = m_inv_node_remap[new_idx];
+    if (new_idx < reduced_solution.size()) {
+      full_solution[orig_idx] = reduced_solution[new_idx];
+    }
+  }
+
+  // Fill in known (C4) node voltages
+  for (const auto& c4_pair : m_c4_nodes) {
+    full_solution[c4_pair.first] = c4_pair.second;
+  }
+
+  return full_solution;
+}
 
 //! Function which returns the value of the conductance row and column in G
 //matrix

@@ -10,6 +10,7 @@ namespace pdnsim {
 enum class SolverType {
   CPU_SUPERLU,              // Use SuperLU direct solver on CPU
   GPU_CUSPARSE_ITERATIVE,   // Use cuSPARSE iterative solver on GPU
+  GPU_CUSOLVER_DIRECT,      // Use cuSOLVER direct solver on GPU
   AUTO                      // Automatically select based on problem size
 };
 

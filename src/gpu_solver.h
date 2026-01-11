@@ -56,6 +56,30 @@ private:
   GPUSparseSolverImpl* pimpl;
 };
 
+// GPU Direct Solver using cuSOLVER
+// Uses sparse LU factorization for direct solve (works with MNA matrices)
+class GPUDirectSolver {
+public:
+  GPUDirectSolver();
+  ~GPUDirectSolver();
+
+  // Main solve interface: Solve GV = J
+  bool Solve(const CSRMatrix& G,              // Conductance matrix (CSR format)
+             const std::vector<double>& J,    // Current vector (RHS)
+             std::vector<double>& V,          // Voltage vector (solution)
+             int n,                            // Matrix dimension
+             int nnz);                         // Number of non-zeros
+
+  // Statistics
+  double GetSolveTime() const;
+  void PrintStatistics() const;
+
+private:
+  // Pimpl pointer to hide CUDA-specific types
+  class GPUDirectSolverImpl;
+  GPUDirectSolverImpl* pimpl;
+};
+
 }  // namespace pdnsim
 
 #endif  // PDNSIM_GPU_SOLVER_H_

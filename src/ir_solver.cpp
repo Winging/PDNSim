@@ -234,14 +234,80 @@ void IRSolver::SolveIR()
       }
       std::cout << std::endl;
 
-      // Solve using GPU
-      gpu_solve_success = m_gpu_solver->Solve(G_gpu, J, V, n, tolerance, max_iterations);
+      // Solve using GPU - choose direct or iterative solver
+      if (m_use_gpu_direct_solver) {
+        // Use GPU direct solver (cuSOLVER) - works with MNA matrices
+        std::cout << "INFO: Using GPU Direct Solver (cuSOLVER)" << std::endl;
+
+        // Create GPU direct solver if not exists
+        if (m_gpu_direct_solver == nullptr) {
+          m_gpu_direct_solver = new pdnsim::GPUDirectSolver();
+        }
+
+        gpu_solve_success = m_gpu_direct_solver->Solve(G_gpu, J, V, n, G_gpu.nnz);
+
+        if (gpu_solve_success) {
+          std::cout << "GPU direct solve completed successfully" << std::endl;
+        }
+      } else {
+        // Use GPU iterative solver (PCG/BiCGSTAB) - requires SPD matrix
+        std::cout << "INFO: Using GPU Iterative Solver (PCG)" << std::endl;
+
+        // Create GPU solver if not exists
+        if (m_gpu_solver == nullptr) {
+          m_gpu_solver = new pdnsim::GPUSparseSolver();
+        }
+
+        gpu_solve_success = m_gpu_solver->Solve(G_gpu, J, V, n, tolerance, max_iterations);
+      }
 
       if (gpu_solve_success) {
         std::cout << "GPU solve completed successfully" << std::endl;
-        std::cout << "Iterations: " << m_gpu_solver->GetIterationCount() << std::endl;
-        std::cout << "Final residual: " << m_gpu_solver->GetFinalResidual() << std::endl;
-        std::cout << "Solve time: " << m_gpu_solver->GetSolveTime() << " ms" << std::endl;
+
+        // Print solver-specific statistics
+        if (m_use_gpu_direct_solver && m_gpu_direct_solver != nullptr) {
+          std::cout << "Solve time: " << m_gpu_direct_solver->GetSolveTime() << " ms" << std::endl;
+        } else if (!m_use_gpu_direct_solver && m_gpu_solver != nullptr) {
+          std::cout << "Iterations: " << m_gpu_solver->GetIterationCount() << std::endl;
+          std::cout << "Final residual: " << m_gpu_solver->GetFinalResidual() << std::endl;
+          std::cout << "Solve time: " << m_gpu_solver->GetSolveTime() << " ms" << std::endl;
+        }
+
+        // Debug: print voltages at a few nodes
+        std::cout << "  Sample voltages from solution:" << std::endl;
+        for (size_t i = 0; i < std::min(size_t(10), V.size()); ++i) {
+          std::cout << "    Node " << i << ": " << V[i] << " V" << std::endl;
+        }
+        // Print C4 node voltages
+        std::cout << "  C4 node voltages in solution:" << std::endl;
+        for (const auto& c4_pair : m_C4Nodes) {
+          NodeIdx idx = c4_pair.first;
+          if (idx < V.size()) {
+            std::cout << "    Node " << idx << ": " << V[idx] << " V" << std::endl;
+          }
+        }
+        // Print some middle nodes
+        std::cout << "  Middle node voltages:" << std::endl;
+        for (size_t i = 380; i < std::min(size_t(395), V.size()); ++i) {
+          std::cout << "    Node " << i << ": " << V[i] << " V" << std::endl;
+        }
+
+        // If using pure Nodal Analysis, reconstruct full solution with C4 voltages
+        if (m_use_pure_nodal_analysis) {
+          std::cout << "Reconstructing full solution from reduced system..." << std::endl;
+          V = m_Gmat->ReconstructFullSolution(V);
+          std::cout << "  Full solution size: " << V.size() << " nodes" << std::endl;
+
+          // Debug: print C4 node voltages
+          std::cout << "  C4 node voltages:" << std::endl;
+          for (const auto& c4_pair : m_C4Nodes) {
+            NodeIdx idx = c4_pair.first;
+            double expected = c4_pair.second;
+            double actual = (idx < V.size()) ? V[idx] : -999;
+            std::cout << "    Node " << idx << ": expected=" << expected
+                      << " V, actual=" << actual << " V" << std::endl;
+          }
+        }
       } else {
         std::cerr << "WARNING: GPU solve failed, falling back to CPU" << std::endl;
       }
@@ -347,6 +413,13 @@ void IRSolver::SolveIR()
         // Copy Eigen result to V vector
         for (int i = 0; i < n; ++i) {
           V[i] = x(i);
+        }
+
+        // If using pure Nodal Analysis, reconstruct full solution with C4 voltages
+        if (m_use_pure_nodal_analysis) {
+          std::cout << "Reconstructing full solution from reduced system..." << std::endl;
+          V = m_Gmat->ReconstructFullSolution(V);
+          std::cout << "  Full solution size: " << V.size() << " nodes" << std::endl;
         }
 
         s = "Completed PDN IR analysis";
@@ -543,6 +616,13 @@ bool IRSolver::SolveIRSuperLU(std::vector<double>& V)
   V.resize(n);
   for (int i = 0; i < n; i++) {
     V[i] = dp[i];
+  }
+
+  // If using pure Nodal Analysis, reconstruct full solution with C4 voltages
+  if (m_use_pure_nodal_analysis) {
+    std::cout << "Reconstructing full solution from reduced system..." << std::endl;
+    V = m_Gmat->ReconstructFullSolution(V);
+    std::cout << "  Full solution size: " << V.size() << " nodes" << std::endl;
   }
 
   // Cleanup SuperLU data structures

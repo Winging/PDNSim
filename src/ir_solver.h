@@ -75,13 +75,31 @@ class IRSolver
     m_gpu_gmat          = nullptr;
     m_use_gpu_assembly  = pdnsim::GpuConfig::GetInstance().use_gpu();
     m_gpu_solver        = nullptr;
+    m_gpu_direct_solver = nullptr;
 #endif
     ReadC4Data();
     ReadResData();
     CreateGmat();
     CreateJ();
-    AddC4Bump();  // Always use MNA formulation (works with SuperLU)
-    m_Gmat->GenerateCSCMatrix();
+
+    if (m_use_pure_nodal_analysis) {
+      // Pure Nodal Analysis: convert voltage sources to Norton equivalents
+      // This makes the matrix SPD, enabling PCG solver on GPU
+      std::cout << "INFO: Using Pure Nodal Analysis (SPD matrix for PCG)" << std::endl;
+      // Initialize matrix WITHOUT C4 constraint rows
+      m_Gmat->InitializeGmatDok(0);  // 0 C4 constraint rows
+      m_Gmat->InitializeGmatNodalAnalysis(m_C4Nodes);
+      m_Gmat->GenerateCSCMatrix();
+      // Adjust RHS to account for Norton current sources
+      m_J = m_Gmat->GenerateRHSNodalAnalysis(m_J);
+    } else {
+      // MNA formulation: add voltage source constraint rows
+      // Works with SuperLU but creates indefinite matrix
+      std::cout << "INFO: Using MNA formulation (indefinite matrix for SuperLU)" << std::endl;
+      m_Gmat->InitializeGmatDok(m_C4Nodes.size());
+      AddC4Bump();
+      m_Gmat->GenerateCSCMatrix();
+    }
 #ifdef HAS_CUDA
     // Optionally convert to GPU format for accelerated solving
     if (m_use_gpu_assembly) {
@@ -98,6 +116,9 @@ class IRSolver
     }
     if (m_gpu_solver != nullptr) {
       delete m_gpu_solver;
+    }
+    if (m_gpu_direct_solver != nullptr) {
+      delete m_gpu_direct_solver;
     }
 #endif
   }
@@ -155,6 +176,10 @@ class IRSolver
   bool                      m_use_gpu_assembly;
   //! GPU iterative solver
   pdnsim::GPUSparseSolver*  m_gpu_solver;
+  //! GPU direct solver (cuSOLVER)
+  pdnsim::GPUDirectSolver*  m_gpu_direct_solver;
+  //! Flag to use GPU direct solver instead of iterative
+  bool                      m_use_gpu_direct_solver{true};  // Default to direct solver (works with MNA)
 #endif
   //! Node density in the lower most layer to append the current sources
   int m_node_density{5400};  // TODO get from somewhere - original value
@@ -174,6 +199,8 @@ class IRSolver
   std::vector<std::tuple<int, double, double>> m_layer_res;
   //! Locations of the C4 bumps in the G matrix
   std::vector<std::pair<NodeIdx,double>>         m_C4Nodes;
+  //! Flag to use pure Nodal Analysis (SPD matrix) instead of MNA (indefinite matrix)
+  bool                                           m_use_pure_nodal_analysis{false};  // Use MNA for GPU direct solver
   //! Function to add C4 bumps to the G matrix (MNA formulation with voltage source constraints)
   bool                                           AddC4Bump();
   //! Function to add C4 bumps using Norton equivalents (current sources with parallel resistance)

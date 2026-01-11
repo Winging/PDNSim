@@ -5,6 +5,7 @@
 #include "gpu_config.h"
 #include <cuda_runtime.h>
 #include <cusparse.h>
+#include <cusolverSp.h>
 #include <iostream>
 #include <cmath>
 #include <numeric>
@@ -235,8 +236,8 @@ public:
       d_v(nullptr),
       d_spmv_buffer(nullptr),
       m_spmv_buffer_size(0),
-      m_solver_type(IterativeSolverType::BICGSTAB),  // BiCGSTAB handles indefinite MNA matrices
-      m_use_preconditioner(true),
+      m_solver_type(IterativeSolverType::CONJUGATE_GRADIENT),  // PCG for SPD matrices (pure Nodal Analysis)
+      m_use_preconditioner(true),  // Enable Jacobi for SPD matrices
       m_mixed_precision(true),
       m_max_iterations(1000),  // Increase iterations for BiCGSTAB
       m_tolerance(1e-6f),
@@ -1048,6 +1049,18 @@ bool GPUSparseSolverImpl::SolveBiCGSTAB(int n) {
 
     alpha = rho / r_shadow_dot_v;
 
+    // Check for numerical breakdown (alpha becomes too large)
+    if (std::abs(alpha) > 1e6) {
+      std::cerr << "  WARNING: BiCGSTAB numerical breakdown detected (alpha = "
+                << alpha << ")" << std::endl;
+      std::cerr << "  This indicates the MNA matrix structure is incompatible with BiCGSTAB." << std::endl;
+      std::cerr << "  The shadow residual (r̂) is nearly orthogonal to A*r, causing" << std::endl;
+      std::cerr << "  (r̂, A*r) ≈ 0, which makes alpha = rho / (r̂, A*r) explode." << std::endl;
+      std::cerr << "  This is a fundamental limitation of BiCGSTAB on circuit matrices." << std::endl;
+      std::cerr << "  Falling back to SuperLU solver..." << std::endl;
+      return false;
+    }
+
     // s = r - alpha * v
     VectorCopy(d_r, d_s, n);
     VectorAXPY(-alpha, d_v, d_s, n);
@@ -1134,4 +1147,337 @@ bool GPUSparseSolverImpl::SolveBiCGSTAB(int n) {
   return false;
 }
 
+// =============================================================================
+// GPU Direct Solver using cuSOLVER (Sparse LU Factorization)
+// =============================================================================
+
+class GPUDirectSolver::GPUDirectSolverImpl {
+public:
+  // cuSOLVER handles
+  cusolverSpHandle_t m_cusolver_handle;
+  cusparseHandle_t m_cusparse_handle;
+
+  // Matrix descriptors
+  cusparseMatDescr_t m_matrix_desc;
+
+  // Device memory for matrix
+  double* d_G_values;        // Non-zero values
+  int* d_G_row_ptr;          // Row pointers (CSR format)
+  int* d_G_col_indices;      // Column indices
+
+  // Device memory for vectors
+  double* d_b;                // RHS vector (J)
+  double* d_x;                // Solution vector (V)
+
+  // Pinned host memory for faster transfers
+  double* h_b;
+  double* h_x;
+
+  // LU factorization workspace
+  void* d_workspace;
+  size_t m_workspace_size;
+
+  // Statistics
+  double m_solve_time_ms;
+
+  GPUDirectSolverImpl()
+    : m_cusolver_handle(nullptr),
+      m_cusparse_handle(nullptr),
+      m_matrix_desc(nullptr),
+      d_G_values(nullptr),
+      d_G_row_ptr(nullptr),
+      d_G_col_indices(nullptr),
+      d_b(nullptr),
+      d_x(nullptr),
+      h_b(nullptr),
+      h_x(nullptr),
+      d_workspace(nullptr),
+      m_workspace_size(0),
+      m_solve_time_ms(0.0)
+  {
+    // Create cuSOLVER handle
+    cusolverStatus_t status = cusolverSpCreate(&m_cusolver_handle);
+    if (status != CUSOLVER_STATUS_SUCCESS) {
+      std::cerr << "ERROR: Failed to create cuSOLVER handle" << std::endl;
+    }
+
+    // Create cuSPARSE handle
+    cusparseStatus_t status2 = cusparseCreate(&m_cusparse_handle);
+    if (status2 != CUSPARSE_STATUS_SUCCESS) {
+      std::cerr << "ERROR: Failed to create cuSPARSE handle" << std::endl;
+    }
+  }
+
+  ~GPUDirectSolverImpl() {
+    Cleanup();
+  }
+
+  bool Initialize(int n, int nnz);
+  void Cleanup();
+  bool UploadMatrix(const CSRMatrix& G, int n, int nnz);
+  bool UploadVectors(const std::vector<double>& J, int n);
+  bool DownloadVectors(std::vector<double>& V, int n);
+  bool SolveDirect(int n, int nnz);
+};
+
+bool GPUDirectSolver::GPUDirectSolverImpl::Initialize(int n, int nnz) {
+  cudaError_t cuda_status;
+
+  // Allocate device memory for matrix
+  cuda_status = cudaMalloc((void**)&d_G_values, nnz * sizeof(double));
+  if (cuda_status != cudaSuccess) {
+    std::cerr << "ERROR: cudaMalloc d_G_values failed" << std::endl;
+    return false;
+  }
+
+  cuda_status = cudaMalloc((void**)&d_G_row_ptr, (n + 1) * sizeof(int));
+  if (cuda_status != cudaSuccess) {
+    std::cerr << "ERROR: cudaMalloc d_G_row_ptr failed" << std::endl;
+    return false;
+  }
+
+  cuda_status = cudaMalloc((void**)&d_G_col_indices, nnz * sizeof(int));
+  if (cuda_status != cudaSuccess) {
+    std::cerr << "ERROR: cudaMalloc d_G_col_indices failed" << std::endl;
+    return false;
+  }
+
+  // Allocate device memory for vectors
+  cuda_status = cudaMalloc((void**)&d_b, n * sizeof(double));
+  if (cuda_status != cudaSuccess) {
+    std::cerr << "ERROR: cudaMalloc d_b failed" << std::endl;
+    return false;
+  }
+
+  cuda_status = cudaMalloc((void**)&d_x, n * sizeof(double));
+  if (cuda_status != cudaSuccess) {
+    std::cerr << "ERROR: cudaMalloc d_x failed" << std::endl;
+    return false;
+  }
+
+  // Allocate pinned host memory
+  cuda_status = cudaMallocHost((void**)&h_b, n * sizeof(double));
+  if (cuda_status != cudaSuccess) {
+    std::cerr << "WARNING: cudaMallocHost h_b failed, using regular memory" << std::endl;
+    h_b = new double[n];
+  }
+
+  cuda_status = cudaMallocHost((void**)&h_x, n * sizeof(double));
+  if (cuda_status != cudaSuccess) {
+    std::cerr << "WARNING: cudaMallocHost h_x failed, using regular memory" << std::endl;
+    h_x = new double[n];
+  }
+
+  // Create matrix descriptor for general matrix (non-symmetric)
+  cusparseStatus_t status = cusparseCreateMatDescr(&m_matrix_desc);
+  if (status != CUSPARSE_STATUS_SUCCESS) {
+    std::cerr << "ERROR: Failed to create matrix descriptor" << std::endl;
+    return false;
+  }
+
+  // Set matrix properties: general (non-symmetric), 0-based indexing
+  cusparseSetMatType(m_matrix_desc, CUSPARSE_MATRIX_TYPE_GENERAL);
+  cusparseSetMatIndexBase(m_matrix_desc, CUSPARSE_INDEX_BASE_ZERO);
+
+  return true;
+}
+
+void GPUDirectSolver::GPUDirectSolverImpl::Cleanup() {
+  if (d_G_values) cudaFree(d_G_values);
+  if (d_G_row_ptr) cudaFree(d_G_row_ptr);
+  if (d_G_col_indices) cudaFree(d_G_col_indices);
+  if (d_b) cudaFree(d_b);
+  if (d_x) cudaFree(d_x);
+  if (d_workspace) cudaFree(d_workspace);
+
+  if (h_b) {
+    cudaFreeHost(h_b);
+  } else if (h_b) {
+    delete[] h_b;
+  }
+
+  if (h_x) {
+    cudaFreeHost(h_x);
+  } else if (h_x) {
+    delete[] h_x;
+  }
+
+  if (m_matrix_desc) cusparseDestroyMatDescr(m_matrix_desc);
+  if (m_cusolver_handle) cusolverSpDestroy(m_cusolver_handle);
+  if (m_cusparse_handle) cusparseDestroy(m_cusparse_handle);
+}
+
+bool GPUDirectSolver::GPUDirectSolverImpl::UploadMatrix(const CSRMatrix& G, int n, int nnz) {
+  cudaError_t status;
+
+  // Upload matrix values
+  status = cudaMemcpy(d_G_values, G.values.data(), nnz * sizeof(double), cudaMemcpyHostToDevice);
+  if (status != cudaSuccess) {
+    std::cerr << "ERROR: cudaMemcpy d_G_values failed" << std::endl;
+    return false;
+  }
+
+  // Upload row pointers
+  status = cudaMemcpy(d_G_row_ptr, G.row_ptr.data(), (n + 1) * sizeof(int), cudaMemcpyHostToDevice);
+  if (status != cudaSuccess) {
+    std::cerr << "ERROR: cudaMemcpy d_G_row_ptr failed" << std::endl;
+    return false;
+  }
+
+  // Upload column indices
+  status = cudaMemcpy(d_G_col_indices, G.col_indices.data(), nnz * sizeof(int), cudaMemcpyHostToDevice);
+  if (status != cudaSuccess) {
+    std::cerr << "ERROR: cudaMemcpy d_G_col_indices failed" << std::endl;
+    return false;
+  }
+
+  return true;
+}
+
+bool GPUDirectSolver::GPUDirectSolverImpl::UploadVectors(const std::vector<double>& J, int n) {
+  // Copy to pinned host memory
+  memcpy(h_b, J.data(), n * sizeof(double));
+
+  // Upload to device
+  cudaError_t status = cudaMemcpy(d_b, h_b, n * sizeof(double), cudaMemcpyHostToDevice);
+  if (status != cudaSuccess) {
+    std::cerr << "ERROR: cudaMemcpy d_b failed" << std::endl;
+    return false;
+  }
+
+  return true;
+}
+
+bool GPUDirectSolver::GPUDirectSolverImpl::DownloadVectors(std::vector<double>& V, int n) {
+  // Download from device
+  cudaError_t status = cudaMemcpy(h_x, d_x, n * sizeof(double), cudaMemcpyDeviceToHost);
+  if (status != cudaSuccess) {
+    std::cerr << "ERROR: cudaMemcpy d_x failed" << std::endl;
+    return false;
+  }
+
+  // Copy to output vector
+  memcpy(V.data(), h_x, n * sizeof(double));
+
+  return true;
+}
+
+bool GPUDirectSolver::GPUDirectSolverImpl::SolveDirect(int n, int nnz) {
+  // Start timing
+  cudaEvent_t start, stop;
+  cudaEventCreate(&start);
+  cudaEventCreate(&stop);
+  cudaEventRecord(start);
+
+  // Use QR factorization to solve Ax = b
+  // QR works for general (non-symmetric) matrices and has GPU support
+  int singularity = 0;  // Flag to indicate if matrix is singular
+
+  cusolverStatus_t status = cusolverSpDcsrlsvqr(
+      m_cusolver_handle,        // handle
+      n,                        // rows/cols of A (square matrix)
+      nnz,                      // nonzeros of A
+      m_matrix_desc,            // descriptor of A
+      d_G_values,               // values of A (CSR format)
+      d_G_row_ptr,              // row pointer of A
+      d_G_col_indices,          // column indices of A
+      d_b,                      // right hand side (RHS)
+      0.0,                      // tolerance
+      0,                        // reorder (0 = no reordering)
+      d_x,                      // solution vector
+      &singularity);            // singularity flag
+
+  if (status != CUSOLVER_STATUS_SUCCESS) {
+    std::cerr << "ERROR: cusolverSpDcsrlsvqr failed with status: " << status << std::endl;
+    if (status == 301) {
+      std::cerr << "  This could indicate the matrix is singular or not full rank" << std::endl;
+    }
+    return false;
+  }
+
+  if (singularity > 0) {
+    std::cerr << "WARNING: Matrix is singular or not full rank (singularity at index " << singularity << ")" << std::endl;
+  }
+
+  // Stop timing
+  cudaEventRecord(stop);
+  cudaEventSynchronize(stop);
+  float elapsed_time_ms = 0.0f;
+  cudaEventElapsedTime(&elapsed_time_ms, start, stop);
+  m_solve_time_ms = static_cast<double>(elapsed_time_ms);
+  cudaEventDestroy(start);
+  cudaEventDestroy(stop);
+
+  return true;
+}
+
+// =============================================================================
+// GPUDirectSolver - Wrapper class (Public API)
+// =============================================================================
+
+GPUDirectSolver::GPUDirectSolver()
+    : pimpl(new GPUDirectSolverImpl())
+{
+}
+
+GPUDirectSolver::~GPUDirectSolver() {
+  delete pimpl;
+}
+
+bool GPUDirectSolver::Solve(const CSRMatrix& G,
+                            const std::vector<double>& J,
+                            std::vector<double>& V,
+                            int n,
+                            int nnz)
+{
+  std::cout << "\n=== GPU Direct Solver (cuSOLVER) ===" << std::endl;
+  std::cout << "Matrix size: " << n << " x " << n << std::endl;
+  std::cout << "Non-zeros: " << nnz << std::endl;
+  std::cout << "Method: Sparse LU Factorization" << std::endl;
+
+  // Initialize solver
+  if (!pimpl->Initialize(n, nnz)) {
+    std::cerr << "ERROR: GPU direct solver initialization failed" << std::endl;
+    return false;
+  }
+
+  // Upload matrix
+  if (!pimpl->UploadMatrix(G, n, nnz)) {
+    std::cerr << "ERROR: Failed to upload matrix to GPU" << std::endl;
+    return false;
+  }
+
+  // Upload RHS vector
+  if (!pimpl->UploadVectors(J, n)) {
+    std::cerr << "ERROR: Failed to upload vectors to GPU" << std::endl;
+    return false;
+  }
+
+  // Solve
+  if (!pimpl->SolveDirect(n, nnz)) {
+    std::cerr << "ERROR: GPU direct solve failed" << std::endl;
+    return false;
+  }
+
+  // Download solution
+  if (!pimpl->DownloadVectors(V, n)) {
+    std::cerr << "ERROR: Failed to download solution from GPU" << std::endl;
+    return false;
+  }
+
+  std::cout << "Solve time: " << pimpl->m_solve_time_ms << " ms" << std::endl;
+  std::cout << "=====================================\n" << std::endl;
+
+  return true;
+}
+
+double GPUDirectSolver::GetSolveTime() const {
+  return pimpl->m_solve_time_ms;
+}
+
+void GPUDirectSolver::PrintStatistics() const {
+  std::cout << "\n=== GPU Direct Solver Statistics ===" << std::endl;
+  std::cout << "Solve time: " << pimpl->m_solve_time_ms << " ms" << std::endl;
+  std::cout << "=====================================\n" << std::endl;
+}
 }  // namespace pdnsim

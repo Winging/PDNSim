@@ -77,7 +77,7 @@ if(CUDA_FOUND)
   enable_language(CUDA)
   set(CMAKE_CUDA_STANDARD 11)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-  set(CMAKE_CUDA_SEPARABLE_COMPILATION ON)
+  set(CMAKE_CUDA_SEPARABLE_COMPILATION OFF)  # Disable to avoid PTX compatibility issues
 
   # Aggressive CUDA optimization flags
   set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -O3 -lineinfo")
@@ -89,8 +89,18 @@ if(CUDA_FOUND)
 
   # Set CUDA architecture (can be overridden with -DCMAKE_CUDA_ARCHITECTURES)
   if(NOT CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES "75;80;86")  # Turing, Ampere, Ampere refresh
+    set(CMAKE_CUDA_ARCHITECTURES "86")  # Focus on Ampere (RTX 30xx) for this system
   endif()
+
+  # Add explicit gencode flags to ensure proper compilation
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -gencode arch=compute_86,code=sm_86")
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xptxas -v")  # Verbose PTXAS output for debugging
+
+  # Disable CUDA JIT cache to avoid stale PTX
+  set(ENV{CUDA_CACHE_DISABLE} "1")
+
+  # Set environment variable for CUDA library selection
+  set(ENV{CUDA_VISIBLE_DEVICES} "0")
 else()
   message(WARNING "CUDA Toolkit not found. GPU acceleration will be disabled.")
 endif()
@@ -301,6 +311,12 @@ if(CUDA_FOUND)
   if(CUSPARSE_LIBRARY)
     target_link_libraries(pdnsim PUBLIC ${CUSPARSE_LIBRARY})
     message(STATUS "Found cuSPARSE: ${CUSPARSE_LIBRARY}")
+  endif()
+  # Link cuSOLVER library for direct sparse solver
+  find_library(CUSOLVER_LIBRARY cusolver HINTS ${CUDA_TOOLKIT_ROOT_DIR}/lib64)
+  if(CUSOLVER_LIBRARY)
+    target_link_libraries(pdnsim PUBLIC ${CUSOLVER_LIBRARY})
+    message(STATUS "Found cuSOLVER: ${CUSOLVER_LIBRARY}")
   endif()
 endif()
 
