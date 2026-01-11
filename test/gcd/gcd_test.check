@@ -142,6 +142,7 @@ under certain conditions; type `show_copying' for details.
 This program comes with ABSOLUTELY NO WARRANTY; for details type `show_warranty'.
 INFO: Design in linked
 INFO: Completed parsing current values
+INFO: Using MNA formulation (indefinite matrix for SuperLU)
 INFO: Starting PDN IR analysis
 INFO: Completed PDN IR analysis
 
